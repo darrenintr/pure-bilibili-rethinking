@@ -354,6 +354,18 @@ struct PaladalaApp: App {
                     UIApplication.shared.endBackgroundTask(token)
                 }
                 downloadGraceToken = token
+                // Release the grace as soon as the last download
+                // finishes instead of holding suspension off for
+                // the full window.
+                Task { @MainActor in
+                    while !DownloadManager.shared.stateByBvid.isEmpty {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                    if downloadGraceToken != .invalid {
+                        UIApplication.shared.endBackgroundTask(downloadGraceToken)
+                        downloadGraceToken = .invalid
+                    }
+                }
             }
         }
         .commands {
