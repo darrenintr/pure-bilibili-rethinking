@@ -70,6 +70,17 @@ final class PaladalaAppDelegate: NSObject, UIApplicationDelegate, MXMetricManage
         return true
     }
 
+
+    /// Keeps in-flight downloads alive for the system's grace
+    /// period (~30s) when the user leaves the app.
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        guard !DownloadManager.shared.stateByBvid.isEmpty else { return }
+        var token: UIBackgroundTaskIdentifier = .invalid
+        token = application.beginBackgroundTask {
+            application.endBackgroundTask(token)
+        }
+    }
+
     func application(
         _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,

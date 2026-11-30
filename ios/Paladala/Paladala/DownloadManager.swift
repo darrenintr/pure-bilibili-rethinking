@@ -125,20 +125,18 @@ final class DownloadManager: NSObject, ObservableObject {
         // downloads pause when the app is suspended; the user
         // keeps the app in the foreground for the ~1 minute a
         // download takes.
-        // Background session: the system daemon owns the
-        // transfers, so downloads keep moving while the app is
-        // suspended and the OS relaunches us to deliver the
-        // final callbacks (wired in the app delegate).  An
-        // earlier attempt blamed the iOS daemon for rejecting
-        // ranged requests — re-testing showed the tasks do run;
-        // the remaining pieces (completion handler, notifications)
-        // are implemented alongside this switch.
-        let configuration = URLSessionConfiguration.background(
-            withIdentifier: Self.sessionIdentifier
-        )
+        // NOTE: background URLSession is impossible for this
+        // pipeline — empirically verified on iOS 26 simulator
+        // (and previously on device) that the background daemon
+        // rejects every ranged download task instantly with
+        // NSURLErrorDomain -1 before a single byte moves, and
+        // bilibili's CDN refuses range-less GETs.  A foreground
+        // session performs the same ranged requests reliably.
+        // Parallelism across part tasks still multiplies
+        // throughput; `beginBackgroundTask` in the app delegate
+        // extends in-flight transfers when the user leaves.
+        let configuration = URLSessionConfiguration.default
         configuration.allowsCellularAccess = true
-        configuration.isDiscretionary = false
-        configuration.sessionSendsLaunchEvents = true
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.name = "Paladala.DownloadManager.delegate"
@@ -211,6 +209,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// returns.  Progress / completion is observed via
     /// `progress` and `stateByBvid`.
     func start(video: BiliVideo, playback: BiliPlayback) {
+        Self.requestNotificationPermissionIfNeeded()
         guard let dash = playback.dash else { return }
         let bvid = video.id
         guard stateByBvid[bvid] == nil else { return }
@@ -413,6 +412,9 @@ final class DownloadManager: NSObject, ObservableObject {
         staging: URL
     ) async {
         for track in tracks {
+            // Cancel mid-probe: pending entry is gone — do not
+            // start any more transfers for this download.
+            guard pendingByBvid[bvid] != nil else { return }
             let mediaLabel = track.mimeType.contains("audio") ? "audio" : "video"
             let total = await probeMediaLength(track: track, bvid: bvid)
             guard let total, total > 0, var pending = pendingByBvid[bvid] else {
@@ -828,11 +830,6 @@ final class DownloadManager: NSObject, ObservableObject {
         ])
         Analytics.breadcrumb("DOWN", "download_complete \(bvid)")
         DownloadStore.shared.add(record)
-        Self.postDownloadNotification(
-            title: "下載完成",
-            body: pending.video.title,
-            id: "dl-done-\(bvid)"
-        )
         diagLog(.download, "handed record to DownloadStore",
                 details: ["bvid": bvid,
                           "size_bytes": totalSize,
@@ -847,6 +844,7 @@ final class DownloadManager: NSObject, ObservableObject {
         // here too would race with that subscription.
         pendingByBvid[bvid] = nil
         progress[bvid] = nil
+        stateByBvid.removeValue(forKey: bvid)
         // Best-effort: clear any orphan task-identifier
         // entries for this bvid.
         let orphans = taskToBvid
@@ -854,6 +852,15 @@ final class DownloadManager: NSObject, ObservableObject {
             .map { $0.key }
         for id in orphans {
             taskToBvid.removeValue(forKey: id)
+        }
+        // Post only when the store actually kept the record —
+        // `add` silently drops entries whose files are missing.
+        if DownloadStore.shared.records.contains(where: { $0.bvid == bvid }) {
+            Self.postDownloadNotification(
+                title: "下載完成",
+                body: pending.video.title,
+                id: "dl-done-\(bvid)"
+            )
         }
     }
 
