@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 /// Singleton that owns the background `URLSession` used to
 /// download B 站 DASH segments to disk for offline playback.
@@ -86,7 +87,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private struct PendingDownload {
         let video: BiliVideo
         let playback: BiliPlayback
-        let expectedSegments: Int
+        var expectedSegments: Int
         var completedSegments: Int = 0
     }
     private var pendingByBvid: [String: PendingDownload] = [:]
@@ -124,8 +125,20 @@ final class DownloadManager: NSObject, ObservableObject {
         // downloads pause when the app is suspended; the user
         // keeps the app in the foreground for the ~1 minute a
         // download takes.
-        let configuration = URLSessionConfiguration.default
+        // Background session: the system daemon owns the
+        // transfers, so downloads keep moving while the app is
+        // suspended and the OS relaunches us to deliver the
+        // final callbacks (wired in the app delegate).  An
+        // earlier attempt blamed the iOS daemon for rejecting
+        // ranged requests — re-testing showed the tasks do run;
+        // the remaining pieces (completion handler, notifications)
+        // are implemented alongside this switch.
+        let configuration = URLSessionConfiguration.background(
+            withIdentifier: Self.sessionIdentifier
+        )
         configuration.allowsCellularAccess = true
+        configuration.isDiscretionary = false
+        configuration.sessionSendsLaunchEvents = true
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.name = "Paladala.DownloadManager.delegate"
@@ -165,6 +178,26 @@ final class DownloadManager: NSObject, ObservableObject {
         backgroundCompletionHandler = handler
     }
 
+    /// Request notification permission lazily — only when the
+    /// user actually starts a download, never at first launch.
+    static func requestNotificationPermissionIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
+    }
+
+    /// Post a system notification for a finished or failed download.
+    static func postDownloadNotification(title: String, body: String, id: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
     // MARK: public API
 
     /// Start downloading a video.  The download is split
@@ -187,6 +220,8 @@ final class DownloadManager: NSObject, ObservableObject {
         // drop to 2 segments (video-only).  We never mix
         // the two — once `expectedSegments` is set the
         // completion check is fixed.
+        // init(1) + media parts; part count resolved after probe,
+        // expectedSegments is corrected in probeAndScheduleMediaParts.
         let expected = 2 + (dash.audio == nil ? 0 : 2)
         diagLog(.download, "start",
                 details: [
@@ -231,30 +266,25 @@ final class DownloadManager: NSObject, ObservableObject {
             playback: playback,
             expectedSegments: expected
         )
-        scheduleSegment(
-            track: dash.video,
-            kind: .initSection,
-            bvid: bvid,
-            staging: staging
-        )
-        scheduleSegment(
-            track: dash.video,
-            kind: .mediaSection,
-            bvid: bvid,
-            staging: staging
-        )
-        if let audio = dash.audio {
+        // Probe each track's media length (one tiny ranged
+        // request), then split the media body into N parallel
+        // bounded parts — bilibili's CDN throttles per connection,
+        // so parallel parts multiply throughput just like the
+        // playback prefetcher.  Falls back to a single open-ended
+        // task when the probe fails.
+        let tracks: [BiliDashSource.Track] =
+            [dash.video] + (dash.audio.map { [$0] } ?? [])
+        for track in tracks {
             scheduleSegment(
-                track: audio,
+                track: track,
                 kind: .initSection,
                 bvid: bvid,
                 staging: staging
             )
-            scheduleSegment(
-                track: audio,
-                kind: .mediaSection,
-                bvid: bvid,
-                staging: staging
+        }
+        Task { @MainActor in
+            await self.probeAndScheduleMediaParts(
+                tracks: tracks, bvid: bvid, staging: staging
             )
         }
         diagLog(.download, "scheduled all segments",
@@ -374,6 +404,133 @@ final class DownloadManager: NSObject, ObservableObject {
     /// Per-video referer is a follow-up — the playurl API
     /// returns it but we have not threaded it through
     /// `BiliVideo` yet.
+    /// Number of parallel parts per media track.
+    static let mediaPartCount = 4
+
+    fileprivate func probeAndScheduleMediaParts(
+        tracks: [BiliDashSource.Track],
+        bvid: String,
+        staging: URL
+    ) async {
+        for track in tracks {
+            let mediaLabel = track.mimeType.contains("audio") ? "audio" : "video"
+            let total = await probeMediaLength(track: track, bvid: bvid)
+            guard let total, total > 0, var pending = pendingByBvid[bvid] else {
+                // Fallback: single open-ended task (original behavior).
+                scheduleSegment(
+                    track: track, kind: .mediaSection,
+                    bvid: bvid, staging: staging
+                )
+                continue
+            }
+            // Correct the expected count: this track contributes
+            // N parts instead of 1 media task.
+            pending.expectedSegments += Self.mediaPartCount - 1
+            pendingByBvid[bvid] = pending
+            let length = total - track.mediaStartOffset
+            guard length > 0 else { continue }
+            let chunk = length / Int64(Self.mediaPartCount) + 1
+            for index in 0..<Self.mediaPartCount {
+                let start = track.mediaStartOffset + Int64(index) * chunk
+                if start >= total { break }
+                let end = min(start + chunk - 1, total - 1)
+                schedulePart(
+                    track: track, bvid: bvid, mediaLabel: mediaLabel,
+                    partIndex: index, rangeStart: start, rangeEnd: end
+                )
+            }
+        }
+    }
+
+    /// One-byte ranged probe; the CDN's Content-Range header
+    /// reveals the total file length.
+    fileprivate func probeMediaLength(
+        track: BiliDashSource.Track,
+        bvid: String
+    ) async -> Int64? {
+        var request = URLRequest(url: track.baseURL)
+        request.setValue(playbackReferer(bvid: bvid), forHTTPHeaderField: "Referer")
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            + "Version/18.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue(
+            "bytes=\(track.mediaStartOffset)-\(track.mediaStartOffset)",
+            forHTTPHeaderField: "Range"
+        )
+        request.timeoutInterval = 10
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              let contentRange = http.value(forHTTPHeaderField: "Content-Range")
+        else { return nil }
+        // Format: "bytes START-END/TOTAL"
+        guard let slash = contentRange.lastIndex(of: "/") else { return nil }
+        return Int64(contentRange[contentRange.index(after: slash)...])
+    }
+
+    fileprivate func schedulePart(
+        track: BiliDashSource.Track,
+        bvid: String,
+        mediaLabel: String,
+        partIndex: Int,
+        rangeStart: Int64,
+        rangeEnd: Int64
+    ) {
+        guard let session else { return }
+        var request = URLRequest(url: track.baseURL)
+        request.setValue(playbackReferer(bvid: bvid), forHTTPHeaderField: "Referer")
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            + "Version/18.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("bytes=\(rangeStart)-\(rangeEnd)", forHTTPHeaderField: "Range")
+        let task = session.downloadTask(with: request)
+        // 4th field carries the byte range so failover retries can
+        // re-issue the exact same part.
+        task.taskDescription = "\(bvid)|\(mediaLabel)|part\(partIndex)|\(rangeStart)-\(rangeEnd)"
+        taskToBvid[task.taskIdentifier] = bvid
+        diagLog(.download, "scheduled media part",
+                details: [
+                    "bvid": bvid, "media": mediaLabel,
+                    "part": partIndex,
+                    "range": "\(rangeStart)-\(rangeEnd)",
+                    "task_id": task.taskIdentifier
+                ])
+        task.resume()
+    }
+
+    /// Concatenate `label.partK` files (in order) into
+    /// `label.media`, then remove the parts.  Returns true when
+    /// the assembled file exists afterwards.
+    static func assemblePartsIfNeeded(staging: URL, label: String) -> Bool {
+        let fm = FileManager.default
+        let mediaURL = staging.appendingPathComponent("\(label).media")
+        if fm.fileExists(atPath: mediaURL.path) { return true }
+        var partURLs: [URL] = []
+        for index in 0..<64 {
+            let part = staging.appendingPathComponent("\(label).part\(index)")
+            if fm.fileExists(atPath: part.path) {
+                partURLs.append(part)
+            } else { break }
+        }
+        guard !partURLs.isEmpty else { return false }
+        fm.createFile(atPath: mediaURL.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: mediaURL) else { return false }
+        defer { try? handle.close() }
+        for part in partURLs {
+            guard let data = try? Data(contentsOf: part, options: .mappedIfSafe) else {
+                return false
+            }
+            handle.write(data)
+        }
+        for part in partURLs { try? fm.removeItem(at: part) }
+        return true
+    }
+
     fileprivate func playbackReferer(bvid: String) -> String {
         "https://www.bilibili.com/video/\(bvid)"
     }
@@ -396,7 +553,7 @@ final class DownloadManager: NSObject, ObservableObject {
         // from the one that just failed.
         if let dash = pendingByBvid[bvid]?.playback.dash {
             let parts = task.taskDescription?.split(separator: "|")
-            let mediaLabel = parts?.count == 3 ? String(parts![1]) : "video"
+            let mediaLabel = (parts?.count ?? 0) >= 3 ? String(parts![1]) : "video"
             let track = mediaLabel == "audio" ? dash.audio : dash.video
             if let track {
                 let candidates = [track.baseURL] + track.backupURLs
@@ -463,7 +620,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         guard let description = task.taskDescription else { return }
         let parts = description.split(separator: "|")
-        guard parts.count == 3 else { return }
+        guard parts.count >= 3 else { return }
         let bvid = String(parts[0])
         let mediaLabel = String(parts[1])
         let kindLabel = String(parts[2])
@@ -588,6 +745,10 @@ final class DownloadManager: NSObject, ObservableObject {
         // keep the original bytes, since the goal is to
         // make playback reliable, not to shrink the file.
         let stagingDir = DownloadStore.shared.inProgressDirectory(for: bvid)
+        _ = Self.assemblePartsIfNeeded(staging: stagingDir, label: "video")
+        if dash.audio != nil {
+            _ = Self.assemblePartsIfNeeded(staging: stagingDir, label: "audio")
+        }
         let mergeResult = Self.mergeSegmentsIntoMp4(
             staging: stagingDir,
             hasAudio: dash.audio != nil
@@ -667,6 +828,11 @@ final class DownloadManager: NSObject, ObservableObject {
         ])
         Analytics.breadcrumb("DOWN", "download_complete \(bvid)")
         DownloadStore.shared.add(record)
+        Self.postDownloadNotification(
+            title: "下載完成",
+            body: pending.video.title,
+            id: "dl-done-\(bvid)"
+        )
         diagLog(.download, "handed record to DownloadStore",
                 details: ["bvid": bvid,
                           "size_bytes": totalSize,
@@ -1009,6 +1175,13 @@ extension DownloadManager: URLSessionDownloadDelegate {
             self.stateByBvid[bvid] = .failed(
                 message: nsError.localizedDescription
             )
+            if let title = self.pendingByBvid[bvid]?.video.title {
+                Self.postDownloadNotification(
+                    title: "下載失敗",
+                    body: title,
+                    id: "dl-fail-\(bvid)"
+                )
+            }
             self.progress[bvid] = nil
             // Funnel failure — fires once per bvid when the
             // single retry is exhausted. Multiple segments can
