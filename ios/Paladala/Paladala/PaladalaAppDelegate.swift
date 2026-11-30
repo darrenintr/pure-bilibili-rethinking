@@ -70,6 +70,8 @@ final class PaladalaAppDelegate: NSObject, UIApplicationDelegate, MXMetricManage
         return true
     }
 
+
+
     func application(
         _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,

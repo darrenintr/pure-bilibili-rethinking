@@ -30,13 +30,67 @@ struct DownloadedVideosView: View {
     /// `ShareLink`; if the temp-file write fails we copy the
     /// report to the clipboard instead.
     @State private var shareURL: URL? = nil
+    @State private var recommendations: [BiliVideo] = []
+    @State private var startingBvids: Set<String> = []
 
     var body: some View {
         Group {
-            if store.records.isEmpty {
+            if store.records.isEmpty && recommendations.isEmpty {
                 emptyState
             } else {
                 List {
+                    if !recommendations.isEmpty {
+                        Section {
+                            ForEach(recommendations) { video in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(video.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(2)
+                                        Text(video.ownerName)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 6)
+                                    let state = DownloadManager.shared.stateByBvid[video.bvid]
+                                    if case .downloading(let p) = state {
+                                        ProgressView(value: p)
+                                            .frame(width: 44)
+                                    } else if case .downloaded = state {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.green)
+                                    } else {
+                                        Button {
+                                            Haptics.tap()
+                                            startSmartDownload(video)
+                                        } label: {
+                                            Image(systemName: startingBvids.contains(video.bvid)
+                                                  ? "arrow.down.circle.fill" : "arrow.down.circle")
+                                                .font(.title3)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(startingBvids.contains(video.bvid))
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        } header: {
+                            HStack {
+                                Text("智能推薦下載")
+                                Spacer()
+                                Button("全部下載") {
+                                    Haptics.tap()
+                                    for video in recommendations {
+                                        startSmartDownload(video)
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                        } footer: {
+                            Text("根據你嘅「稍後再看」清單推薦，方便離線觀看")
+                                .font(.caption2)
+                        }
+                    }
                     ForEach(store.records) { record in
                         Button {
                             Haptics.tap()
@@ -62,6 +116,7 @@ struct DownloadedVideosView: View {
                 .background(PaladalaTheme.canvas)
             }
         }
+        .task { await loadRecommendations() }
         .navigationTitle("離線快取")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -180,7 +235,40 @@ struct DownloadedVideosView: View {
 /// One row in `DownloadedVideosView`.  Mirrors the chrome
 /// of `VideoListRow` so the two lists feel like siblings
 /// (cover on the left, title + meta on the right).
-private struct DownloadedVideoRow: View {
+private 
+extension DownloadedVideosView {
+    /// 智能推薦：watch-later 清單係用戶親手標記「想睇」嘅片，
+    /// 係離線下載嘅最佳候選 — 過濾已下載/下載緊嘅之後展示。
+    func loadRecommendations() async {
+        guard authStore.isLoggedIn else { return }
+        guard let videos = try? await repository.watchLaterVideos() else { return }
+        let downloaded = Set(DownloadStore.shared.records.map(\.bvid))
+        let active = Set(DownloadManager.shared.stateByBvid.keys)
+        recommendations = videos.filter {
+            !downloaded.contains($0.bvid) && !active.contains($0.bvid)
+        }
+    }
+
+    func startSmartDownload(_ video: BiliVideo) {
+        guard !startingBvids.contains(video.bvid) else { return }
+        startingBvids.insert(video.bvid)
+        Task {
+            do {
+                let playback = try await repository.playback(for: video)
+                await MainActor.run {
+                    DownloadManager.shared.start(video: video, playback: playback)
+                    startingBvids.remove(video.bvid)
+                }
+            } catch {
+                await MainActor.run { startingBvids.remove(video.bvid) }
+                diagLog(.download, "smart download playback fetch failed",
+                        details: ["bvid": video.bvid, "error": "\(error)"])
+            }
+        }
+    }
+}
+
+struct DownloadedVideoRow: View {
     let record: DownloadRecord
 
     /// Cached `Date.FormatStyle` for the row's
