@@ -209,10 +209,13 @@ final class DownloadManager: NSObject, ObservableObject {
     /// returns.  Progress / completion is observed via
     /// `progress` and `stateByBvid`.
     func start(video: BiliVideo, playback: BiliPlayback) {
-        Self.requestNotificationPermissionIfNeeded()
         guard let dash = playback.dash else { return }
+        Self.requestNotificationPermissionIfNeeded()
         let bvid = video.id
         guard stateByBvid[bvid] == nil else { return }
+        // Already saved: smart-download batch actions can re-offer
+        // a completed video before the list refreshes.
+        guard !DownloadStore.shared.records.contains(where: { $0.bvid == bvid }) else { return }
         // VOD with audio = 4 segments (video.init, video.media,
         // audio.init, audio.media).  If for some reason the
         // playurl response did not include an audio track we

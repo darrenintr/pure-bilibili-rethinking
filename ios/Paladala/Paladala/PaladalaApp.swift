@@ -5,6 +5,8 @@ import UIKit
 
 @main
 struct PaladalaApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var downloadGraceToken: UIBackgroundTaskIdentifier = .invalid
     @UIApplicationDelegateAdaptor(PaladalaAppDelegate.self) private var appDelegate
     @StateObject private var router = AppRouter()
     @StateObject private var authStore = AuthStore()
@@ -341,6 +343,19 @@ struct PaladalaApp: App {
         // same shortcuts.  Everything routes through the active
         // `MiniPlayerStore` controller, so the items disable
         // themselves when nothing is playing.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                // Keep in-flight downloads alive for the system grace
+                // period — scene-based apps never call
+                // applicationDidEnterBackground on the delegate.
+                guard !DownloadManager.shared.stateByBvid.isEmpty else { return }
+                var token: UIBackgroundTaskIdentifier = .invalid
+                token = UIApplication.shared.beginBackgroundTask {
+                    UIApplication.shared.endBackgroundTask(token)
+                }
+                downloadGraceToken = token
+            }
+        }
         .commands {
             CommandMenu("播放控制") {
                 // Buffering counts as playing for the toggle:
