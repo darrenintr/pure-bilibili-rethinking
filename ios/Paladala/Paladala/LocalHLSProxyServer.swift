@@ -80,74 +80,6 @@ extension ProxyServerError: LocalizedError {
 /// A 127.0.0.1-only HTTP server that exposes an HLS manifest
 /// for a single `BiliPlayback`.  Always access through
 /// `LocalHLSProxyServer.shared`.
-/// Rolling per-host throughput measurements collected from real
-/// chunk fetches. B站 throttles per connection, and mirror quality
-/// differs by an order of magnitude on the same network (field
-/// measurement: akam 2.8 MB/s vs cosov 1.2 MB/s) — yet the playurl
-/// backup list is unordered. Steering chunk rotation by measured
-/// throughput makes fast hosts serve the majority of chunks while
-/// the hedge race keeps measuring the rest for free.
-final class BtrHostThroughput: @unchecked Sendable {
-    static let shared = BtrHostThroughput()
-
-    private struct Stat {
-        /// EWMA of bytes/second. Alpha is high enough to react to
-        /// congestion within a few chunks, low enough that one
-        /// slow chunk doesn't sink a host.
-        var ewma: Double
-    }
-
-    private let lock = NSLock()
-    private var stats: [String: Stat] = [:]
-
-    func record(host: String, bytes: Int, elapsedMs: Int) {
-        guard elapsedMs > 0, bytes > 0, !host.isEmpty else { return }
-        let bps = Double(bytes) / (Double(elapsedMs) / 1000.0)
-        lock.lock()
-        if var existing = stats[host] {
-            existing.ewma = existing.ewma * 0.6 + bps * 0.4
-            stats[host] = existing
-        } else {
-            stats[host] = Stat(ewma: bps)
-        }
-        lock.unlock()
-    }
-
-    func score(host: String) -> Double? {
-        lock.lock()
-        let value = stats[host]?.ewma
-        lock.unlock()
-        return value
-    }
-
-    /// Order candidates fastest-first. Hosts with no measurement
-    /// yet sort ahead of measured-but-slow ones (optimistic
-    /// exploration) but behind measured-fast ones; ties keep the
-    /// upstream order so the first chunk of a session looks
-    /// identical to the pre-steering behaviour.
-    func ordered(_ candidates: [URL]) -> [URL] {
-        guard candidates.count > 1 else { return candidates }
-        return candidates.enumerated().sorted { lhs, rhs in
-            let ls = score(host: lhs.element.host ?? "")
-            let rs = score(host: rhs.element.host ?? "")
-            switch (ls, rs) {
-            case let (l?, r?):
-                if l != r { return l > r }
-                return lhs.offset < rhs.offset
-            case (nil, nil):
-                return lhs.offset < rhs.offset
-            case (_?, nil):
-                // Measured beats unmeasured only when the
-                // measurement is decent (> 300 KB/s); a host we
-                // know is slow yields to the unknown.
-                return (ls ?? 0) >= 300_000
-            case (nil, _?):
-                return (rs ?? 0) < 300_000
-            }
-        }.map { $0.element }
-    }
-}
-
 final class LocalHLSProxyServer: @unchecked Sendable {
     /// OS-chosen port (`0`).  `NWListener.start` picks a real
     /// loopback port on its own; the `requiredLocalEndpoint`
@@ -201,20 +133,14 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         _customHostResolver = resolver
     }
 
-    /// The result of a successful SIDX preparation.  Built
-    /// by `preparePlayback(...)` and consumed by
-    /// `publishAndStart(...)` which writes the indices into
-    /// the proxy's manifest cache.  Value type so it can
-    /// cross closure / Task boundaries safely.
-    ///
-    /// **Not marked `Sendable`** because `TrackSegmentIndex`
-    /// itself doesn't declare conformance; the proxy is a
-    /// `final class` (not an `actor`), so all async hops
-    /// stay on the same instance and the Sendable check
-    /// isn't required by the concurrency checker.
-    struct PreparedPlayback {
-        let video: TrackSegmentIndex
-        let audio: TrackSegmentIndex?
+    struct PreparedTrack: Sendable {
+        let index: TrackSegmentIndex
+        let upstreamIndex: Int
+    }
+
+    struct PreparedPlayback: Sendable {
+        let video: PreparedTrack
+        let audio: PreparedTrack?
     }
 
     /// Coarse-grained lifecycle state for the proxy.  The
@@ -234,7 +160,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             case .idle: return "idle"
             case .listening(let port): return "listening(port: \(port))"
             case .manifestReady(let p):
-                return "manifestReady(video: \(p.video.fragments.count), audio: \(p.audio?.fragments.count ?? 0))"
+                return "manifestReady(video: \(p.video.index.fragments.count), audio: \(p.audio?.index.fragments.count ?? 0))"
             case .failed(let reason): return "failed(\(reason))"
             }
         }
@@ -275,6 +201,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
 
     enum PlaybackPreparationError: Error, CustomStringConvertible {
         case noDash
+        case directRequiresRemoteDASH
         case missingSIDXRange(host: String)
         case sidxFetchFailed(host: String, reason: String)
         case sidxParseFailed(host: String, reason: String)
@@ -285,6 +212,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             switch self {
             case .noDash:
                 return "playback has no DASH source"
+            case .directRequiresRemoteDASH:
+                return "direct preparation requires a remote DASH source"
             case .missingSIDXRange(let host):
                 return "missing SIDX range for \(host)"
             case .sidxFetchFailed(let host, let reason):
@@ -373,32 +302,15 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         timeoutMs: Int = 500,
         pollIntervalMs: Int = 5
     ) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
-            // PR-C Task 4: explicit `[weak self]` so the
-            // @Sendable Task closure doesn't capture a strong
-            // reference to this non-MainActor final class.
-            // Poll off the UI actor: a busy first frame must not
-            // delay the listener deadline or playback startup.
-            // `cont` is the Continuation, captured strongly on
-            // purpose so the Task can resume it; the listener
-            // check is the only self access.
-            Task { [weak self] in
-                while true {
-                    guard let self else {
-                        cont.resume(throwing: CancellationError()); return
-                    }
-                    // Check readiness before the deadline in case the executor
-                    // was scheduled after the listener became ready.
-                    if self.listenerState == .ready {
-                        cont.resume(); return
-                    }
-                    if Date() >= deadline {
-                        cont.resume(throwing: ProxyServerError.listenerTimeout); return
-                    }
-                    try? await Task.sleep(nanoseconds: UInt64(pollIntervalMs) * 1_000_000)
-                }
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while true {
+            try Task.checkCancellation()
+            // The ready callback publishes the port under the same lock.
+            if lock.withLock({ listener?.state == .ready && baseURL != nil }) { return }
+            guard ContinuousClock.now < deadline else {
+                throw ProxyServerError.listenerTimeout
             }
+            try await Task.sleep(for: .milliseconds(pollIntervalMs))
         }
     }
 
@@ -431,7 +343,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// Total bytes streamed from the B站 CDN to AVPlayer.
     /// Sampled by `PlayerController.refresh()` for the
     /// network-speed overlay on the loading screen.
-    private(set) var byteCount: Int64 = 0
+    private var streamedByteCount: Int64 = 0
+    var byteCount: Int64 { lock.withLock { streamedByteCount } }
 
     // MARK: lifecycle
 
@@ -451,17 +364,12 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// segment router falls back to the existing Range
     /// path until the local file lands.
     ///
-    /// Steps:
-    /// 1. Reset the previous playback state while keeping the listener bound.
-    /// 2. `beginServing()` bumps the generation counter.
-    /// 3. `preparePlayback(...)` fetches and validates SIDX
-    ///    for both tracks in parallel.
-    /// 4. `publishAndStart(...)` writes the prepared indices
-    ///    to the manifest cache, ensures the listener is
-    ///    bound, and waits for the listener to be `.ready`.
+    /// Each serve starts a generation, validates the track indices in
+    /// parallel, and publishes after the loopback listener is ready.
     func serve(playback: BiliPlayback,
                bvid: String? = nil,
                cid: Int64? = nil) async throws -> URL {
+        try Task.checkCancellation()
         guard playback.dash != nil else {
             throw PlaybackPreparationError.noDash
         }
@@ -477,25 +385,13 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         // this port; cancelling it here lets the old NWListener's delayed
         // .cancelled callback race the replacement listener and clear the
         // new baseURL while manifest preparation is in flight.
-        resetPlaybackStateKeepingListener()
-
-        if prepSession == nil {
-            prepSession = Self.makePrepSession()
-        }
-
-        // Stash playback + context under lock.  Whether we
-        // end up reading from disk (localContext) or
-        // upstream (CDN) is decided later by `isLocalMode()`
-        // based on this same flag.
-        setCurrentPlayback(playback)
+        let generation = try beginServing(playback: playback, bvid: bvid, cid: cid)
 
         // Seed probe cache synchronously when the file is
         // already on disk; otherwise kick off upstream
         // `Range: bytes=0-0` probes so the first media
         // playlist can be multi-segment.
-        primeProbesForCurrentPlayback()
-
-        let generation = beginServing()
+        primeProbes(for: playback)
 
         // Skip SIDX prep entirely for downloaded playback —
         // the bytes live on disk and the segment router
@@ -505,57 +401,9 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 playback,
                 generation: generation
             )
-            try Task.checkCancellation()
-            guard generation == currentPrepGenerationValue() else {
-                diagLog(.playback, "LocalHLSProxyServer manifest prep stale",
-                        details: [
-                            "generation": generation,
-                            "currentGeneration": currentPrepGenerationValue()
-                        ])
-                throw CancellationError()
-            }
-            // **PR-C (Phase 2)**: record the prefetch
-            // identity so the segment router can read from
-            // the on-disk cache once the prefetch finishes.
-            // For the local-mode branch we leave it nil —
-            // the local router reads from `localContext`,
-            // not from the prefetch cache, so we don't want
-            // segment requests to try to look up the wrong
-            // bvid/cid.
-            // Keep the same quality fallback used by the prefetch
-            // trigger.  Some playurl responses omit the selected
-            // track's `id`; in that case `selectedVideoQn` is nil,
-            // but the prefetch is keyed by the first accept-quality
-            // value.  Persisting the resolved qn here lets the
-            // segment router find that cache entry after it lands.
-            setCurrentIdentity(
-                bvid: bvid,
-                cid: cid,
-                qn: Self.resolvedPrefetchQuality(
-                    requested: playback.selectedVideoQn,
-                    acceptQuality: playback.acceptQuality
-                )
+            return try await publishRemotePlayback(
+                prepared, for: playback, generation: generation, bvid: bvid, cid: cid
             )
-            let url = try await publishAndStart(
-                prepared: prepared,
-                generation: generation
-            )
-            // **PR-C (Phase 2)**: kick off the auto-prefetch
-            // in the background.  The segment router will
-            // serve the first few segments from the existing
-            // B站 Range path while the prefetch downloads;
-            // once the file lands on disk the router
-            // automatically switches to the local copy
-            // (commit 2 of this series).  No-op when either
-            // bvid or cid is missing — the caller didn't
-            // have the identity handy, e.g. for the LAN
-            // share helper.
-            triggerPrefetchIfPossible(
-                bvid: bvid, cid: cid,
-                qn: playback.selectedVideoQn,
-                playback: playback
-            )
-            return url
         } else {
             // Local playback: no SIDX prep.  Just ensure
             // the listener, wait for `.ready`, and emit
@@ -575,6 +423,41 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 generation: generation
             )
         }
+    }
+
+    /// Start loopback playback with the indexes and CDN mirrors already
+    /// validated by `prepareDirectPlayback(_:)` for this same playback.
+    func servePrepared(
+        _ prepared: PreparedPlayback,
+        playback: BiliPlayback,
+        bvid: String? = nil,
+        cid: Int64? = nil
+    ) async throws -> URL {
+        guard playback.dash != nil, playback.localContext == nil else {
+            throw PlaybackPreparationError.directRequiresRemoteDASH
+        }
+        let generation = try beginServing(playback: playback, bvid: bvid, cid: cid)
+        return try await publishRemotePlayback(
+            prepared, for: playback, generation: generation, bvid: bvid, cid: cid
+        )
+    }
+
+    private func publishRemotePlayback(
+        _ prepared: PreparedPlayback,
+        for playback: BiliPlayback,
+        generation: UInt64,
+        bvid: String?,
+        cid: Int64?
+    ) async throws -> URL {
+        let url = try await publishAndStart(prepared: prepared, generation: generation)
+        // Keep existing cache hits, but avoid starting a competing full-track
+        // download while BTR is already filling large segments on demand.
+        if !prefersManualBTR && !shouldAccelerateStall(prepared) {
+            triggerPrefetchIfPossible(
+                bvid: bvid, cid: cid, qn: playback.selectedVideoQn, playback: playback
+            )
+        }
+        return url
     }
 
     /// Build a placeholder `PreparedPlayback` for the local
@@ -600,7 +483,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             sidxRange: nil,
             totalDuration: 0
         )
-        return PreparedPlayback(video: placeholder, audio: nil)
+        return PreparedPlayback(video: PreparedTrack(index: placeholder, upstreamIndex: 0), audio: nil)
     }
 
     /// **PR-C (Phase 2)**: kick off the background auto-
@@ -693,30 +576,6 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         requested ?? acceptQuality?.first
     }
 
-    /// Begin a new serving generation.  Bumps
-    /// `currentPrepGeneration` under `lock` and clears any
-    /// stale manifest state.  Returns the new generation
-    /// value; the caller passes it through to `preparePlayback`
-    /// and `publishAndStart` to keep them mutually consistent.
-    func beginServing() -> UInt64 {
-        lock.lock()
-        // Preserve the no-reset invariant introduced for
-        // Build 182: even `stop()` no longer resets the
-        // counter to zero, so an in-flight prep never sees
-        // its captured generation suddenly become "stale".
-        // We still clear the manifest cache here because
-        // a brand-new playback has different bytes.
-        trackSegmentIndex.removeAll()
-        decidedModes.removeAll()
-        failoverIndex.removeAll()
-        currentPrepGeneration &+= 1
-        let newGeneration = currentPrepGeneration
-        lock.unlock()
-        diagLog(.playback, "LocalHLSProxyServer generation bumped",
-                details: ["generation": newGeneration])
-        return newGeneration
-    }
-
     /// Thread-safe read of `currentPrepGeneration` for
     /// callers (like the playlist handler) that compare a
     /// captured generation against the current value.
@@ -732,51 +591,32 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// **PR-C (Phase 2 — local-prefetch routing)**: stash the
-    /// bvid + cid that identify the active prefetch cache
-    /// entry, so the segment router can match incoming
-    /// `/segment` requests to on-disk bytes.  Set under
-    /// `lock` by `serve(playback:bvid:cid:)`; cleared by
-    /// `stop()`.  `nil` for non-prefetchable paths
-    /// (downloaded playback via `serveLocal(playback:)`,
-    /// LAN share, live).
-    private func setCurrentIdentity(
-        bvid: String?, cid: Int64?, qn: Int?
-    ) {
-        lock.lock()
-        currentBvid = bvid
-        currentCid = cid
-        currentQn = qn
-        lock.unlock()
-    }
-
     private func setCurrentLivePlayback(_ playback: BiliLivePlayback) {
         lock.lock()
         currentLivePlayback = playback
         lock.unlock()
     }
 
-    private func setFailoverIndex(_ index: Int, for primaryURL: URL) {
+    private func publishPreparedManifest(
+        _ prepared: PreparedPlayback,
+        generation: UInt64
+    ) throws -> URL {
         lock.lock()
-        failoverIndex[primaryURL] = index
-        lock.unlock()
-    }
-
-    private func publishPreparedManifest(_ prepared: PreparedPlayback) -> (URL?, URL?) {
-        lock.lock()
-        let videoURL = currentPlayback?.dash?.video.baseURL
-        let audioURL = currentPlayback?.dash?.audio?.baseURL
-        trackSegmentIndex.removeAll()
-        decidedModes.removeAll()
-        if let videoURL {
-            trackSegmentIndex[videoURL] = prepared.video
+        defer { lock.unlock() }
+        try Task.checkCancellation()
+        guard generation == currentPrepGeneration else { throw CancellationError() }
+        guard let baseURL, let dash = currentPlayback?.dash else {
+            throw PlaybackPreparationError.listenerFailed("listener bound but playback URL is missing")
         }
-        if let audio = prepared.audio, let audioURL {
-            trackSegmentIndex[audioURL] = audio
+
+        trackSegmentIndex[dash.video.baseURL] = prepared.video.index
+        failoverIndex[dash.video.baseURL] = prepared.video.upstreamIndex
+        if let audio = prepared.audio, let track = dash.audio {
+            trackSegmentIndex[track.baseURL] = audio.index
+            failoverIndex[track.baseURL] = audio.upstreamIndex
         }
         state = .manifestReady(prepared)
-        lock.unlock()
-        return (videoURL, audioURL)
+        return baseURL.appendingPathComponent("playlist.m3u8")
     }
 
     private func isServing(playback: BiliPlayback) -> Bool {
@@ -882,6 +722,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// If all CDNs 403/404 the proxy surfaces a 502 to AVPlayer
     /// so it can report a transient upstream failure.
     func serveLive(playback: BiliLivePlayback) async throws -> URL {
+        try Task.checkCancellation()
         guard !playback.hlsCandidates.isEmpty else {
             throw PlaybackPreparationError.noDash
         }
@@ -915,6 +756,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         // Stash the live state under lock.  Routes read it on
         // every request so swapping `serveLive(...)` is
         // immediately observable.
+        try Task.checkCancellation()
         setCurrentLivePlayback(playback)
 
         guard let base = safeBaseURL else {
@@ -940,46 +782,14 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             "generation": generation,
             "hasAudio": dash.audio != nil
         ])
-        defer {
-            // No-op defer — error logging happens in catch
-            // blocks below so we can include the generation.
-        }
-
-        // Per-track deadline: protects against upstream
-        // hang on the first byte-range fetch.  Even with
-        // video + audio in parallel, each track is still
-        // bounded to 10 s wall-clock — without this, a
-        // single hung fetch could swallow the entire
-        // startup budget.
-        let perTrackDeadlineSeconds: Double = 10
-
         do {
-            // Prepare both tracks concurrently. The previous sequential
-            // awaits made audio start only after video validation, so a
-            // slow audio CDN could be cancelled during music startup.
-            async let videoIndex = raceWithDeadline(
-                seconds: perTrackDeadlineSeconds,
-                label: "video"
-            ) {
-                try await self.prepareTrackSegmentIndex(
-                    dash.video, kind: "video", referer: referer
-                )
-            }
-            async let audioIndex = self.prepareOptionalAudioIndex(
-                dash.audio,
-                referer: referer,
-                deadline: perTrackDeadlineSeconds
-            )
-
-            let preparedVideo = try await videoIndex
-            let preparedAudio = try await audioIndex
-
+            let prepared = try await prepareTrackIndexes(dash, referer: referer, mode: .probeAssisted)
             diagLog(.playback, "Playback manifest prep completed", details: [
                 "generation": generation,
-                "videoReferences": preparedVideo.fragments.count,
-                "audioReferences": preparedAudio?.fragments.count ?? 0
+                "videoReferences": prepared.video.index.fragments.count,
+                "audioReferences": prepared.audio?.index.fragments.count ?? 0
             ])
-            return PreparedPlayback(video: preparedVideo, audio: preparedAudio)
+            return prepared
         } catch let err where err is CancellationError {
             // The user (or `retryPlayback()`) cancelled the
             // load — that's a normal teardown, not a
@@ -1001,18 +811,53 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         }
     }
 
+    /// Prepare CDN byte ranges independently of any active loopback playback.
+    func prepareDirectPlayback(_ playback: BiliPlayback) async throws -> PreparedPlayback {
+        try Task.checkCancellation()
+        guard let dash = playback.dash, playback.localContext == nil else {
+            throw PlaybackPreparationError.directRequiresRemoteDASH
+        }
+        let session = lock.withLock { () -> URLSession in
+            if let prepSession { return prepSession }
+            let session = Self.makePrepSession()
+            prepSession = session
+            return session
+        }
+        return try await prepareTrackIndexes(
+            dash, referer: playback.referer.absoluteString, mode: .direct(session)
+        )
+    }
+
+    private enum PreparationMode: Sendable {
+        case probeAssisted
+        case direct(URLSession)
+    }
+
+    private func prepareTrackIndexes(
+        _ dash: BiliDashSource,
+        referer: String,
+        mode: PreparationMode
+    ) async throws -> PreparedPlayback {
+        async let video = raceWithDeadline(seconds: 10, label: "video") {
+            try await self.prepareTrackSegmentIndex(
+                dash.video, kind: "video", referer: referer, mode: mode
+            )
+        }
+        async let audio = prepareOptionalAudioIndex(dash.audio, referer: referer, mode: mode)
+        let prepared = try await PreparedPlayback(video: video, audio: audio)
+        try Task.checkCancellation()
+        return prepared
+    }
+
     private func prepareOptionalAudioIndex(
         _ track: BiliDashSource.Track?,
         referer: String,
-        deadline: Double
-    ) async throws -> TrackSegmentIndex? {
+        mode: PreparationMode
+    ) async throws -> PreparedTrack? {
         guard let track else { return nil }
-        return try await raceWithDeadline(
-            seconds: deadline,
-            label: "audio"
-        ) {
+        return try await raceWithDeadline(seconds: 10, label: "audio") {
             try await self.prepareTrackSegmentIndex(
-                track, kind: "audio", referer: referer
+                track, kind: "audio", referer: referer, mode: mode
             )
         }
     }
@@ -1049,51 +894,23 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         }
     }
 
-    /// Write the prepared manifest to the proxy's cache and
-    /// ensure the listener is bound.  Awaits the listener's
-    /// `.ready` state and returns the playlist URL only
-    /// after `state == .manifestReady`.  Returns the
-    /// generation match check; if a newer prep superseded
-    /// this one while we were awaiting, throws
-    /// `CancellationError` so the caller can return without
-    /// binding AVPlayer.
+    /// Wait for the listener, then publish the manifest and selected mirrors
+    /// together if this generation is still current.
     func publishAndStart(
         prepared: PreparedPlayback,
         generation: UInt64
     ) async throws -> URL {
-        // Generation gate — refuse to publish if the
-        // current generation has moved on.
-        guard generation == currentPrepGenerationValue() else {
-            diagLog(.playback, "LocalHLSProxyServer publishAndStart stale",
-                    details: [
-                        "generation": generation,
-                        "currentGeneration": currentPrepGenerationValue()
-                    ])
-            throw CancellationError()
-        }
-
-        // Look up the URL keys for the cache from the
-        // active playback (PreparedPlayback doesn't carry
-        // them — TrackSegmentIndex is opaque to its DTO).
-        // Read under `lock` so a concurrent `stop()`
-        // can't nil out `currentPlayback` mid-publish.
-        let videoURL: URL?
-        let audioURL: URL?
-        (videoURL, audioURL) = publishPreparedManifest(prepared)
+        try Task.checkCancellation()
+        guard generation == currentPrepGenerationValue() else { throw CancellationError() }
+        try await ensureListenerAsync()
+        try await waitForListener()
+        let url = try publishPreparedManifest(prepared, generation: generation)
 
         diagLog(.playback, "Playback manifest ready", details: [
             "generation": generation,
-            "videoReferences": prepared.video.fragments.count,
-            "audioReferences": prepared.audio?.fragments.count ?? 0
+            "videoReferences": prepared.video.index.fragments.count,
+            "audioReferences": prepared.audio?.index.fragments.count ?? 0
         ])
-
-        // Ensure listener is running and wait for it.
-        try await ensureListenerAsync()
-        try await waitForListener()
-
-        guard let url = currentPlaylistURL else {
-            throw PlaybackPreparationError.listenerFailed("listener bound but baseURL is nil")
-        }
         return url
     }
 
@@ -1115,9 +932,6 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// overlap: by the time `serve()` runs, results are hot.
     func prewarmProbes(for playback: BiliPlayback) {
         guard playback.localContext == nil else { return }
-        if prepSession == nil {
-            prepSession = Self.makePrepSession()
-        }
         let referer = playback.referer.absoluteString
         if let video = playback.dash?.video {
             startMediaTotalProbe(for: video, referer: referer)
@@ -1127,8 +941,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         }
     }
 
-    private func primeProbesForCurrentPlayback() {
-        guard let playback = currentPlayback else { return }
+    private func primeProbes(for playback: BiliPlayback) {
         if let local = playback.localContext {
             if let video = playback.dash?.video {
                 registerLocalFileSize(
@@ -1161,45 +974,48 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         }
     }
 
-    /// Clear per-playback state while retaining the process-wide loopback
-    /// listener and its stable base URL. `serve(playback:)` uses this when
-    /// switching VOD sessions; full lifecycle teardown still goes through
-    /// `stop()`. Keeping the listener avoids an old NWListener cancellation
-    /// callback clearing the URL published by a newly-created listener.
-    private func resetPlaybackStateKeepingListener() {
-        var streamsToCancel: [StreamingProxyTask] = []
-        lock.lock()
-        currentPlayback = nil
-        localContext = nil
-        currentLivePlayback = nil
-        currentBvid = nil
-        currentCid = nil
-        currentQn = nil
-        // probedSizes / probeInFlight are deliberately NOT cleared:
-        // they are keyed by upstream URL (which embeds the auth
-        // token), so entries never go stale within a session, and
-        // `prewarmProbes` fires before this reset — clearing here
-        // would discard the warmed results and re-probe the same
-        // hosts inside the startup critical path. Memory cost is a
-        // handful of Int64s per video opened.
-        failedProbes.removeAll()
-        failoverIndex.removeAll()
-        trackSegmentIndex.removeAll()
-        decidedModes.removeAll()
-        inFlightRanges.removeAll()
-        streamsToCancel = Array(activeStreams.values)
-        activeStreams.removeAll()
-        if baseURL != nil, port != 0 {
-            state = .listening(port: port)
-        } else {
-            state = .idle
+    /// Install a VOD generation while retaining the loopback listener and
+    /// any warmed CDN probes.
+    private func beginServing(playback: BiliPlayback, bvid: String?, cid: Int64?) throws -> UInt64 {
+        let (generation, streamsToCancel, jobsToCancel, keptListener) = try lock.withLock {
+            try Task.checkCancellation()
+            currentPrepGeneration &+= 1
+            if prepSession == nil { prepSession = Self.makePrepSession() }
+            currentPlayback = playback
+            localContext = playback.localContext
+            currentLivePlayback = nil
+            let isRemote = playback.localContext == nil
+            currentBvid = isRemote ? bvid : nil
+            currentCid = isRemote ? cid : nil
+            currentQn = isRemote ? Self.resolvedPrefetchQuality(
+                requested: playback.selectedVideoQn,
+                acceptQuality: playback.acceptQuality
+            ) : nil
+            // Successful and in-flight probes are keyed by signed CDN URL.
+            failedProbes.removeAll()
+            failoverIndex.removeAll()
+            trackSegmentIndex.removeAll()
+            decidedModes.removeAll()
+            inFlightRanges.removeAll()
+            let streams = Array(activeStreams.values)
+            activeStreams.removeAll()
+            if baseURL != nil, port != 0 {
+                state = .listening(port: port)
+            } else {
+                state = .idle
+            }
+            let jobs = Array(btrJobs.values)
+            btrJobs.removeAll()
+            btrTracks.removeAll()
+            return (currentPrepGeneration, streams, jobs, listener != nil)
         }
-        lock.unlock()
         for stream in streamsToCancel {
             stream.cancel()
         }
+        for job in jobsToCancel { job.cancel() }
         diagLog(.playback, "LocalHLSProxyServer playback state reset",
-                details: ["keptListener": listener != nil])
+                details: ["keptListener": keptListener, "generation": generation])
+        return generation
     }
 
     /// Stop the server.  After this call `baseURL` is `nil`
@@ -1212,20 +1028,11 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         // evidence of which subsystem died first.  The
         // final aggregate `"LocalHLSProxyServer stopped"`
         // log line at the end still fires as a summary.
-        var streamsToCancel: [StreamingProxyTask] = []
-        let hadPrep = prepSession != nil
+        lock.lock()
+        currentPrepGeneration &+= 1
+        let sessionToCancel = prepSession
         diagLog(.proxy, "stop: cancelling prepSession",
-                details: ["hadSession": hadPrep])
-        // Cancel any in-flight SIDX preparation *before* we
-        // clear the dictionaries it writes to.  Build 182:
-        // prep runs inline in `serve(playback:) async`; the
-        // awaiting task is the caller's `loadTask`, and
-        // cancellation propagates via `Task.checkCancellation`
-        // inside the prep body.  URLSession invalidate
-        // below drops any in-flight `URLSessionDataTask`s
-        // even if the cooperative cancellation has not
-        // landed yet.
-        prepSession?.invalidateAndCancel()
+                details: ["hadSession": sessionToCancel != nil])
         prepSession = nil
         let hadListener = listener != nil
         diagLog(.proxy, "stop: listener.cancel",
@@ -1234,7 +1041,6 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         listener = nil
         lanListener?.cancel()
         lanListener = nil
-        lock.lock()
         currentPlayback = nil
         localContext = nil
         currentLivePlayback = nil
@@ -1250,6 +1056,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         // CDN file that has since been re-ranged.
         probedSizes.removeAll()
         probeInFlight.removeAll()
+        failedProbes.removeAll()
         // Failover cursors also reset on stop — a new
         // playback should always start on its primary CDN.
         failoverIndex.removeAll()
@@ -1260,24 +1067,22 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         // Clear session-mode decisions so the next playback
         // re-evaluates SIDX availability from scratch.
         decidedModes.removeAll()
-        // Build 182: do NOT reset `currentPrepGeneration` to 0.
-        // An in-flight prep's captured `myGeneration` would
-        // suddenly become stale and the result would be
-        // discarded.  Bumping happens in `beginServing()` at
-        // the start of every new playback — that's the
-        // single source of truth for "is this prep still
-        // current?".
         inFlightRanges.removeAll()
         let streamCount = activeStreams.count
         diagLog(.proxy, "stop: cancelling streams",
                 details: ["count": streamCount])
-        streamsToCancel = Array(activeStreams.values)
+        let jobsToCancel = Array(btrJobs.values)
+        btrJobs.removeAll()
+        btrTracks.removeAll()
+        let streamsToCancel = Array(activeStreams.values)
         activeStreams.removeAll()
         port = 0
         baseURL = nil
         lanBaseURL = nil
         state = .idle
         lock.unlock()
+        for job in jobsToCancel { job.cancel() }
+        sessionToCancel?.invalidateAndCancel()
         for stream in streamsToCancel {
             stream.cancel()
         }
@@ -1594,7 +1399,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private var port: UInt16 = 0
     private var currentPlayback: BiliPlayback?
     /// **PR-C (Phase 2)**: identity of the active prefetch
-    /// cache entry.  See `setCurrentIdentity(bvid:cid:qn:)` for
+    /// cache entry.  See `beginServing(playback:bvid:cid:)` for
     /// lifetime.  Read by `proxySegment` / `proxySegmentRange`
     /// to route a segment request to the on-disk bytes when
     /// the prefetch has completed.
@@ -1629,15 +1434,11 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// documentation only — a future caller that kicks off
     /// background prep can resume storing it here.
     private var preparationTask: Task<Void, Error>? = nil
-    /// Generation counter bumped at the start of every
-    /// `preparePlayback`.  Snapshotted alongside
+    /// Generation counter bumped when serving starts or stops.
+    /// Snapshotted alongside
     /// `decidedModes` so a `/video.m3u8` request that captured
     /// the previous playback's mode decision does not leak
     /// through after the proxy re-serves with a new playback.
-    /// **Build 182**: never reset to `0`.  `stop()` leaves
-    /// the counter alone so an in-flight prep never sees its
-    /// captured generation suddenly become stale; the bump
-    /// lives entirely in `beginServing()`.
     fileprivate var currentPrepGeneration: UInt64 = 0
 
     /// Coarse-grained lifecycle state.  Updated under `lock`
@@ -1653,6 +1454,9 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// from disk vs. the upstream CDN.
     private var localContext: LocalPlaybackContext?
     private var activeStreams: [UUID: StreamingProxyTask] = [:]
+    private let btrDefaults: UserDefaults
+    private var btrJobs: [UUID: Task<Void, Never>] = [:]
+    private var btrTracks: [URL: BTRTrackState] = [:]
     /// Tracks in-flight upstream byte ranges so we can detect and
     /// resolve overlaps when AVPlayer issues concurrent sub-segment
     /// requests (e.g., two overlapping `/media` ranges for the same
@@ -1989,33 +1793,73 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private func prepareTrackSegmentIndex(
         _ track: BiliDashSource.Track,
         kind: String,
-        referer: String
-    ) async throws -> TrackSegmentIndex {
-        var failures: [String] = []
+        referer: String,
+        mode: PreparationMode
+    ) async throws -> PreparedTrack {
         let candidates = [track.baseURL] + track.backupURLs
-        let orderedCandidates = await preparationCandidates(from: candidates)
-        for candidate in orderedCandidates {
-            try Task.checkCancellation()
-            do {
-                let index = try await prepareTrackSegmentIndex(
-                    track,
-                    kind: kind,
-                    referer: referer,
-                    sourceURL: candidate
-                )
-                let selectedIndex = candidates.firstIndex(of: candidate) ?? 0
-                setFailoverIndex(selectedIndex, for: track.baseURL)
-                return index
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                failures.append("\(candidate.host ?? ""): \(error)")
-            }
+        var seen: Set<URL> = []
+        let unique = candidates.filter { seen.insert($0).inserted }
+        let ordered: [URL]
+        switch mode {
+        case .probeAssisted:
+            ordered = await preparationCandidates(from: unique)
+        case .direct:
+            ordered = unique
         }
-        throw PlaybackPreparationError.segmentValidationFailed(
-            host: track.baseURL.host ?? "",
-            reason: failures.joined(separator: " | ")
-        )
+        try Task.checkCancellation()
+
+        // A one-byte probe can succeed on a CDN that stalls on the SIDX.
+        // Hedge actual validation while giving a fast primary time to finish.
+        let concurrentCandidates = min(3, ordered.count)
+        return try await withThrowingTaskGroup(of: PreparedTrack.self) { group in
+            func startCandidate(at offset: Int, after delay: Duration) {
+                let candidate = ordered[offset]
+                let upstreamIndex = candidates.firstIndex(of: candidate) ?? 0
+                // Leave part of the track budget for mirrors queued behind this one.
+                let hasQueuedCandidate = offset < ordered.count - concurrentCandidates
+                group.addTask { [self] in
+                    if delay > .zero { try await Task.sleep(for: delay) }
+                    let validate: @Sendable () async throws -> TrackSegmentIndex = {
+                        try await self.prepareTrackSegmentIndex(
+                            track, kind: kind, referer: referer, sourceURL: candidate, mode: mode
+                        )
+                    }
+                    let index: TrackSegmentIndex
+                    if hasQueuedCandidate {
+                        index = try await raceWithDeadline(
+                            seconds: 3, label: candidate.host ?? kind, validate
+                        )
+                    } else {
+                        index = try await validate()
+                    }
+                    return PreparedTrack(index: index, upstreamIndex: upstreamIndex)
+                }
+            }
+
+            for offset in 0..<concurrentCandidates {
+                startCandidate(at: offset, after: .milliseconds(600 * offset))
+            }
+            defer { group.cancelAll() }
+            var next = concurrentCandidates
+            var failures: [String] = []
+            while let result = await group.nextResult() {
+                try Task.checkCancellation()
+                switch result {
+                case .success(let prepared):
+                    return prepared
+                case .failure(let error):
+                    failures.append(String(describing: error))
+                    if next < ordered.count {
+                        startCandidate(at: next, after: .zero)
+                        next += 1
+                    }
+                }
+            }
+            throw PlaybackPreparationError.segmentValidationFailed(
+                host: track.baseURL.host ?? "",
+                reason: failures.joined(separator: " | ")
+            )
+        }
     }
 
     /// Give the parallel size probes a short opportunity to identify a
@@ -2089,7 +1933,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         _ track: BiliDashSource.Track,
         kind: String,
         referer: String,
-        sourceURL: URL
+        sourceURL: URL,
+        mode: PreparationMode
     ) async throws -> TrackSegmentIndex {
         try Task.checkCancellation()
         let prepStarted = Date()
@@ -2109,79 +1954,87 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 ])
             }
         }
-        guard let indexRange = track.indexRange else {
+        guard let indexRange = track.indexRange,
+              let sidxRange = Self.validTrackRange(indexRange),
+              Self.validTrackRange(track.initializationRange) != nil else {
             throw PlaybackPreparationError.missingSIDXRange(
                 host: sourceURL.host ?? ""
             )
         }
 
-        let fileSize: UInt64
-        do {
-            fileSize = try await fetchFileSize(
-                url: sourceURL,
-                referer: referer,
-                kind: kind
-            )
-        } catch {
-            throw PlaybackPreparationError.sidxFetchFailed(
-                host: sourceURL.host ?? "",
-                reason: "\(error)"
-            )
-        }
-        let sidxRange = indexRange.offset ..< (indexRange.offset + indexRange.length)
         let initRange = playlistInitializationRange(for: track)
-
-        // Guard: if the SIDX offset from the API exceeds the CDN file size
-        // (schema drift / CDN file was replaced since the API response), the
-        // resulting inverted range would crash `fetchExactRange`'s
-        // `precondition(!range.isEmpty)`.  Surface as a clean preparation
-        // failure instead.
-        let sidxUpperBound = Int64(fileSize)
-        guard sidxRange.lowerBound < sidxUpperBound else {
-            throw PlaybackPreparationError.sidxFetchFailed(
-                host: sourceURL.host ?? "",
-                reason: "sidx offset \(sidxRange.lowerBound) >= fileSize \(fileSize)"
-            )
-        }
-
-        let prefixLength: Int64 = 64 * 1024
-        let combinedEnd = min(
-            sidxUpperBound,
-            max(sidxRange.upperBound, sidxRange.upperBound + prefixLength)
-        )
-        // Defensive: ensure the range is valid even when the SIDX upper bound
-        // and prefix produce a value ≤ sidxRange.lowerBound.
-        let combinedRange = combinedEnd > sidxRange.lowerBound
-            ? sidxRange.lowerBound..<combinedEnd
-            : sidxRange.lowerBound..<sidxUpperBound
-
-        let combined: RangeFetchOutcome
+        let combined: Data
+        let combinedRange: Range<Int64>
+        let fileSize: Int64
+        let elapsedMs: Int
+        let requireInBandPrefix: Bool
         do {
-            combined = try await fetchExactRange(
-                url: sourceURL,
-                range: combinedRange,
-                referer: referer,
-                purpose: "\(kind) sidx+prefix"
-            )
+            switch mode {
+            case .probeAssisted:
+                fileSize = try await fetchFileSize(url: sourceURL, referer: referer, kind: kind)
+                guard sidxRange.upperBound <= fileSize else { throw RangeFetchError.invalidResponse }
+                let prefixEnd = sidxRange.upperBound + min(64 * 1024, fileSize - sidxRange.upperBound)
+                combinedRange = sidxRange.lowerBound..<prefixEnd
+                let outcome = try await fetchExactRange(
+                    url: sourceURL, range: combinedRange, referer: referer, purpose: "\(kind) sidx+prefix"
+                )
+                combined = outcome.data
+                elapsedMs = outcome.elapsedMs
+                requireInBandPrefix = false
+            case .direct(let session):
+                let prefixStart = max(track.mediaStartOffset, sidxRange.upperBound)
+                let (end, overflow) = prefixStart.addingReportingOverflow(4 * 1024)
+                guard initRange.upperBound <= sidxRange.lowerBound,
+                      !overflow, end - initRange.lowerBound <= 1024 * 1024 else {
+                    throw RangeFetchError.invalidResponse
+                }
+                let started = Date()
+                (combined, combinedRange, fileSize) = try await fetchDirectPreparationRange(
+                    url: sourceURL, range: initRange.lowerBound..<end, referer: referer, session: session
+                )
+                elapsedMs = elapsedMilliseconds(since: started)
+                requireInBandPrefix = true
+            }
+            guard sidxRange.upperBound <= combinedRange.upperBound,
+                  !requireInBandPrefix || Self.isValidInitialization(combined, length: initRange.count) else {
+                throw RangeFetchError.invalidResponse
+            }
         } catch {
+            try Task.checkCancellation()
             throw PlaybackPreparationError.sidxFetchFailed(
                 host: sourceURL.host ?? "",
                 reason: "\(error)"
             )
         }
 
-        let sidxLength = Int(sidxRange.upperBound - sidxRange.lowerBound)
-        let sidxData = combined.data.prefix(sidxLength)
+        let start = Int(sidxRange.lowerBound - combinedRange.lowerBound)
+        let end = Int(sidxRange.upperBound - combinedRange.lowerBound)
         let parsed: SIDX
         do {
             parsed = try parseSIDX(
-                Data(sidxData),
-                absoluteOffset: UInt64(indexRange.offset)
+                combined.subdata(in: start..<end),
+                absoluteOffset: UInt64(sidxRange.lowerBound)
             )
         } catch {
             throw PlaybackPreparationError.sidxParseFailed(
                 host: sourceURL.host ?? "",
                 reason: "\(error)"
+            )
+        }
+
+        // Bound SIDX arithmetic before the index builder converts offsets
+        // to Int64 and accumulates the segment lengths.
+        let referenceBytes = parsed.references.reduce(UInt64(0)) { $0 + UInt64($1.referencedSize) }
+        let bytesAfterSIDX = UInt64(fileSize) - parsed.sidxEndOffset
+        let referenceTableBytes = (parsed.version == 0 ? UInt64(24) : 32)
+            + 12 * UInt64(parsed.references.count)
+        guard parsed.timescale > 0, !parsed.references.isEmpty,
+              parsed.boxSize >= parsed.headerSize + referenceTableBytes,
+              parsed.firstOffset <= bytesAfterSIDX,
+              referenceBytes <= bytesAfterSIDX - parsed.firstOffset,
+              !requireInBandPrefix || parsed.references.allSatisfy({ $0.referenceType == 0 }) else {
+            throw PlaybackPreparationError.sidxParseFailed(
+                host: sourceURL.host ?? "", reason: "invalid SIDX bounds or references"
             )
         }
 
@@ -2196,12 +2049,16 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 index,
                 upstream: sourceURL,
                 referer: referer,
-                mediaStartOffset: track.mediaStartOffset,
-                fileSize: Int64(fileSize),
+                mediaStartOffset: requireInBandPrefix
+                    ? max(track.mediaStartOffset, sidxRange.upperBound)
+                    : track.mediaStartOffset,
+                fileSize: fileSize,
                 combinedRange: combinedRange,
-                combinedData: combined.data
+                combinedData: combined,
+                requireInBandPrefix: requireInBandPrefix
             )
         } catch {
+            try Task.checkCancellation()
             throw PlaybackPreparationError.segmentValidationFailed(
                 host: sourceURL.host ?? "",
                 reason: "\(error)"
@@ -2217,16 +2074,23 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 + "-\(validated.initializationRange.upperBound - 1)",
             "sidxRange": "\(sidxRange.lowerBound)-\(sidxRange.upperBound - 1)",
             "combinedRange": "\(combinedRange.lowerBound)-\(combinedRange.upperBound - 1)",
-            "elapsedMs": combined.elapsedMs
+            "elapsedMs": elapsedMs,
+            "directPreparation": requireInBandPrefix
         ])
         return validated
+    }
+
+    private static func validTrackRange(_ range: BiliDashSource.ByteRange) -> Range<Int64>? {
+        let (end, overflow) = range.offset.addingReportingOverflow(range.length)
+        guard range.offset >= 0, range.length > 0, !overflow else { return nil }
+        return range.offset..<end
     }
 
     private func fetchFileSize(
         url: URL,
         referer: String,
         kind: String
-    ) async throws -> UInt64 {
+    ) async throws -> Int64 {
         // `serve(playback:)` starts a lightweight bytes=0-0 probe before
         // SIDX preparation. Reuse that result instead of issuing a second
         // request for the same range; on some Bilibili CDN hosts the second
@@ -2235,7 +2099,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         for _ in 0..<20 {
             let cached = cachedProbeSize(for: url)
             if let cached, cached > 0 {
-                return UInt64(cached)
+                return cached
             }
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 50_000_000)
@@ -2249,7 +2113,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         )
         guard let contentRange = outcome.contentRange,
               let totalString = contentRange.split(separator: "/").last,
-              let total = UInt64(totalString) else {
+              let total = Int64(totalString), total > 0 else {
             throw RangeFetchError.missingContentRange
         }
         return total
@@ -2260,6 +2124,71 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     private func cachedProbeSize(for url: URL) -> Int64? {
         lock.lock(); defer { lock.unlock() }
         return probedSizes[url]
+    }
+
+    private func fetchDirectPreparationRange(
+        url: URL,
+        range: Range<Int64>,
+        referer: String,
+        session: URLSession
+    ) async throws -> (data: Data, range: Range<Int64>, fileSize: Int64) {
+        var request = Self.makeRangeRequest(url: url, range: range, referer: referer)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (bytes, response) = try await session.bytes(for: request)
+        let task = bytes.task
+        do {
+            let metadata = try Self.validatedDirectRange(response, requested: range)
+            let expectedLength = metadata.range.count
+            let data = try await withTaskCancellationHandler {
+                var data = Data(capacity: expectedLength)
+                for try await byte in bytes {
+                    guard data.count < expectedLength else {
+                        throw RangeFetchError.mismatchedLength(expected: expectedLength, actual: data.count + 1)
+                    }
+                    data.append(byte)
+                }
+                try Task.checkCancellation()
+                guard data.count == expectedLength else {
+                    throw RangeFetchError.mismatchedLength(expected: expectedLength, actual: data.count)
+                }
+                return data
+            } onCancel: {
+                task.cancel()
+            }
+            return (data, metadata.range, metadata.fileSize)
+        } catch {
+            task.cancel()
+            throw error
+        }
+    }
+
+    /// A ranged response may end earlier than requested only at the stated EOF.
+    static func validatedDirectRange(
+        _ response: URLResponse,
+        requested range: Range<Int64>
+    ) throws -> (range: Range<Int64>, fileSize: Int64) {
+        guard !range.isEmpty, range.lowerBound >= 0 else { throw RangeFetchError.invalidResponse }
+        guard let http = response as? HTTPURLResponse else { throw RangeFetchError.invalidResponse }
+        guard http.statusCode == 206 else { throw RangeFetchError.unexpectedStatus(http.statusCode) }
+        guard let header = http.value(forHTTPHeaderField: "Content-Range") else {
+            throw RangeFetchError.missingContentRange
+        }
+        let (start, end, total) = parseContentRangeHeader(header)
+        let upperBound = min(range.upperBound, total)
+        guard total > range.lowerBound, start == range.lowerBound, end == upperBound - 1 else {
+            throw RangeFetchError.mismatchedContentRange(
+                expected: "bytes \(range.lowerBound)-\(range.upperBound - 1)/TOTAL (or clamped at EOF)",
+                actual: header
+            )
+        }
+        let count = upperBound - range.lowerBound
+        if let length = http.value(forHTTPHeaderField: "Content-Length"), Int64(length) != count {
+            throw RangeFetchError.invalidResponse
+        }
+        if let encoding = http.value(forHTTPHeaderField: "Content-Encoding"), encoding.lowercased() != "identity" {
+            throw RangeFetchError.invalidResponse
+        }
+        return (start..<upperBound, total)
     }
 
     private func fetchExactRange(
@@ -2273,26 +2202,14 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         let end = range.upperBound - 1
         let expectedLength = Int(range.upperBound - range.lowerBound)
         let requestedRange = "bytes=\(range.lowerBound)-\(end)"
-        var request = URLRequest(url: url)
-        request.setValue(requestedRange, forHTTPHeaderField: "Range")
-        request.setValue(referer, forHTTPHeaderField: "Referer")
-        request.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
-            + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-            + "Version/18.0 Mobile/15E148 Safari/604.1",
-            forHTTPHeaderField: "User-Agent"
-        )
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        // Per-request cap; the session's `timeoutIntervalForRequest`
-        // is the ceiling when this is unset.
-        request.timeoutInterval = 10
+        let request = Self.makeRangeRequest(url: url, range: range, referer: referer)
 
         // Async fetch on the long-lived prep session.  No
         // `DispatchSemaphore` — this is the whole point of the
         // deadlock fix: the awaiting task suspends instead of
         // blocking the calling thread.
         try Task.checkCancellation()
-        guard let prepSession else {
+        guard let prepSession = lock.withLock({ prepSession }) else {
             // `stop()` ran while this request was in-flight.
             // Surface as a hard timeout so the per-track
             // deadline race above can pick it up cleanly.
@@ -2314,20 +2231,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         let response: URLResponse
         do {
             (data, response) = try await prepSession.data(for: request)
-        } catch is CancellationError {
-            logRangeFetchFailure(
-                purpose: purpose,
-                url: url,
-                requestedRange: requestedRange,
-                status: nil,
-                contentRange: nil,
-                contentLength: nil,
-                dataCount: nil,
-                elapsedMs: elapsedMilliseconds(since: startTime),
-                error: RangeFetchError.timedOut
-            )
-            throw RangeFetchError.timedOut
         } catch {
+            try Task.checkCancellation()
             let wrapped = RangeFetchError.requestFailed(
                 "\(type(of: error)) \(error.localizedDescription)"
             )
@@ -2451,6 +2356,20 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         )
     }
 
+    private static func makeRangeRequest(url: URL, range: Range<Int64>, referer: String) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+        request.setValue(referer, forHTTPHeaderField: "Referer")
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            + "Version/18.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        return request
+    }
+
     private func logRangeFetchFailure(
         purpose: String,
         url: URL,
@@ -2535,7 +2454,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         mediaStartOffset: Int64,
         fileSize: Int64,
         combinedRange: Range<Int64>,
-        combinedData: Data
+        combinedData: Data,
+        requireInBandPrefix: Bool
     ) async throws -> TrackSegmentIndex {
         // Build 182 structural pre-check: validate every
         // fragment's byte range is sane (positive length, in
@@ -2579,7 +2499,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         //     DEBUG macro is on (production keeps just [0])
         let samples = Self.validationSampleIndices(
             count: index.fragments.count,
-            full: Self.fullValidationEnabled
+            full: !requireInBandPrefix && Self.fullValidationEnabled
         )
         var validatedPrefixes: [Int: String] = [:]
         for sampleIndex in samples {
@@ -2587,7 +2507,10 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             let fragment = index.fragments[sampleIndex]
             let fragmentByteCount = fragment.byteRange.upperBound
                 - fragment.byteRange.lowerBound
-            let prefixLength = min(Int64(4096), fragmentByteCount)
+            let availablePrefixBytes = requireInBandPrefix
+                ? combinedRange.upperBound - fragment.byteRange.lowerBound
+                : 4096
+            let prefixLength = min(4096, fragmentByteCount, availablePrefixBytes)
             guard prefixLength > 0 else {
                 throw SegmentBoundaryValidationError.fetchFailed(
                     index: sampleIndex,
@@ -2603,6 +2526,11 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 let end = start + Int(prefixLength)
                 prefix = combinedData.subdata(in: start..<end)
             } else {
+                guard !requireInBandPrefix else {
+                    throw SegmentBoundaryValidationError.fetchFailed(
+                        index: sampleIndex, offset: fragment.byteRange.lowerBound
+                    )
+                }
                 let outcome = try await fetchExactRange(
                     url: upstream,
                     range: prefixRange,
@@ -2612,7 +2540,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 prefix = outcome.data
             }
             let first16 = Self.hexPrefix(prefix, count: 16)
-            guard Self.isValidFragmentStart(prefix) else {
+            guard Self.isValidFragmentStart(prefix, fragmentLength: fragmentByteCount) else {
                 diagLog(.playback,
                         "LocalHLSProxyServer segment boundary rejected",
                         details: [
@@ -2659,8 +2587,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         // Build the result.  All fragments are emitted (the
         // SIDX is authoritative for the byte ranges); only
         // the prefix hex was sampled.
-        let fragments: [MediaFragment] = index.fragments.map { fragment in
-            let i = index.fragments.firstIndex(of: fragment) ?? 0
+        let fragments: [MediaFragment] = index.fragments.enumerated().map { i, fragment in
             let hex = validatedPrefixes[i] ?? ""
             return MediaFragment(
                 byteRange: fragment.byteRange,
@@ -2676,7 +2603,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             timescale: index.timescale,
             firstMediaOffset: index.firstMediaOffset,
             sidxRange: index.sidxRange,
-            totalDuration: index.totalDuration
+            totalDuration: index.totalDuration,
+            upstreamFileSize: fileSize
         )
     }
 
@@ -2710,7 +2638,21 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         #endif
     }
 
-    private static func isValidFragmentStart(_ data: Data) -> Bool {
+    private static func isValidInitialization(_ data: Data, length: Int) -> Bool {
+        var cursor = 0
+        var hasFTYP = false
+        var hasMOOV = false
+        while cursor < length {
+            guard let header = mp4BoxHeader(in: data, at: cursor),
+                  header.size <= length - cursor else { return false }
+            if header.type == "ftyp" { hasFTYP = true }
+            if header.type == "moov", hasFTYP { hasMOOV = true }
+            cursor += header.size
+        }
+        return hasMOOV
+    }
+
+    private static func isValidFragmentStart(_ data: Data, fragmentLength: Int64) -> Bool {
         let allowedBeforeMoof = Set(["styp", "emsg", "prft", "free", "skip", "moof"])
         var cursor = 0
         var scanned = 0
@@ -2720,13 +2662,10 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                 return false
             }
             if header.type == "moof" {
-                return cursor < 64 * 1024
+                return Int64(header.size) <= fragmentLength - Int64(cursor)
             }
-            let next = cursor + header.size
-            if next > data.count {
-                return false
-            }
-            cursor = next
+            guard header.size <= data.count - cursor else { return false }
+            cursor += header.size
             scanned += 1
         }
         return false
@@ -2751,7 +2690,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             for i in 0..<8 {
                 size64 = (size64 << 8) | UInt64(data[offset + 8 + i])
             }
-            guard size64 <= UInt64(Int.max) else { return nil }
+            guard size64 >= 16, size64 <= UInt64(Int.max) else { return nil }
             return (Int(size64), type)
         }
         guard size32 >= 8 else { return nil }
@@ -2771,7 +2710,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// `internal` so `PaladalaTests` can build isolated
     /// instances without colliding with the process-wide
     /// `shared` singleton.
-    internal init(port: UInt16 = 0) {
+    internal init(port: UInt16 = 0, btrDefaults: UserDefaults = .standard) {
+        self.btrDefaults = btrDefaults
         self.port = port
         prepSession = Self.makePrepSession()
     }
@@ -3621,7 +3561,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// for `/segment?u=…&k=video|audio&n=<idx>` — the URL
     /// shape the SIDX-driven playlist generator emits.
 ///
-/// Each fragment is fetched as a single upstream Range request
+/// Each fragment is fetched as one or more upstream Range requests
 /// and returned as `200 OK` with `Content-Length` set to the
 /// fragment's real byte count.  No `EXT-X-BYTERANGE` magic —
 /// AVPlayer treats this as a normal HLS segment and the timeline
@@ -3685,6 +3625,10 @@ fileprivate func proxySegmentRange(
                      reason: "missing k", connID: connID)
         return
     }
+    guard upstream == track.baseURL || track.backupURLs.contains(upstream) else {
+        respondError(connection: connection, status: 503, reason: "stale track", connID: connID)
+        return
+    }
     guard let nString = params["n"], let idx = Int(nString), idx >= 0 else {
         respondError(connection: connection, status: 400,
                      reason: "missing n", connID: connID)
@@ -3729,10 +3673,10 @@ fileprivate func proxySegmentRange(
     // is in upstream-file coordinates (the same ones the
     // cache file was written from), so a hit serves the
     // exact bytes AVPlayer would have got over the wire.
-    if let (bvid, cid, qn) = currentIdentity(),
+    if let key = currentCacheKey(for: source),
        let kind = kindForTrackKind(params["k"]),
        let hit = tryLocalSegment(
-            bvid: bvid, qn: qn, cid: cid, kind: kind,
+            key: key, kind: kind,
             absRange: frag.byteRange
        ) {
         diagLog(.playback,
@@ -3746,7 +3690,7 @@ fileprivate func proxySegmentRange(
                     "bytes": hit.data.count,
                     "fileSize": hit.totalSize
                 ])
-        touchPrefetchEntry(bvid: bvid, qn: qn, cid: cid)
+        touchPrefetchEntry(key: key)
         // `/segment` uses a 200 OK + full-body response
         // (not 206 + Content-Range) because each segment
         // is its own self-contained resource per the
@@ -3764,24 +3708,10 @@ fileprivate func proxySegmentRange(
         )
         return
     }
-    let byteCount = frag.byteRange.count
-    // BTR (Bilibili-thread-ripper style): split the segment
-    // into parallel Range chunks fanned across the track's CDN
-    // mirrors when enabled and the segment is big enough to
-    // benefit. Small segments and inits stay on the single
-    // stream — chunking them only adds round trips.
-    if Self.btrEnabled, byteCount >= Self.btrMinBytes {
-        serveSegmentViaBTR(
-            track: track,
-            byteRange: frag.byteRange,
-            idx: idx,
-            kind: params["k"] ?? "?",
-            referer: referer,
-            connection: connection,
-            connID: connID
-        )
-        return
-    }
+    if serveSegmentViaBTR(
+        track: track, fragment: frag, idx: idx, kind: params["k"] ?? "?",
+        referer: referer, connection: connection, connID: connID, generation: capturedGen
+    ) { return }
     serveSegmentSingleStream(
         track: track,
         byteRange: frag.byteRange,
@@ -3830,7 +3760,7 @@ fileprivate func proxySegmentRange(
             // contained segment.
             clientSentRange: false,
             contentRangeShift: nil,
-            passContentRange: false,
+            isWholeResource: true,
             connID: connID,
             rangeStart: byteRange.lowerBound,
             rangeEnd: byteRange.upperBound - 1
@@ -3851,325 +3781,163 @@ fileprivate func proxySegmentRange(
         }
     }
 
-    // MARK: - BTR (thread-ripper) chunked fetch
+    // MARK: - BTR (Bilibili-thread-ripper) parallel Range loading
 
-    /// Whether the multi-threaded segment fetch is on. Stored in
-    /// UserDefaults so the 設定 toggle applies without a restart;
-    /// defaults to on.
-    private static var btrEnabled: Bool {
-        UserDefaults.standard.object(forKey: "paladala.btrEnabled") as? Bool ?? true
-    }
-    /// Threads per segment. `paladala.btrThreads == 0` means
-    /// auto → 4, matching BTR's default; the UI slider writes
-    /// 1...8.
-    private static var btrThreads: Int {
-        let raw = UserDefaults.standard.integer(forKey: "paladala.btrThreads")
-        return raw > 0 ? min(raw, 8) : 8
-    }
-    /// Segments below this size are not worth chunking.
-    private static let btrMinBytes: Int64 = 256 * 1024
-    /// Target chunk size; the actual count is also capped by
-    /// `btrThreads` so big segments spread wider.
-    private static let btrChunkBytes: Int64 = 256 * 1024
-    private static let btrMaxChunks = 8
-
-    /// Milliseconds a chunk fetch may run on the primary mirror
-    /// before a hedged duplicate fires on the backup. Sized from
-    /// field data: p50 chunk latency is ~165ms, so 700ms only
-    /// duplicates genuinely slow connections.
-    private static let btrHedgeMs: UInt64 = 700
-
-    /// Race one chunk across mirrors: the primary starts
-    /// immediately, each backup joins after a staggered hedge
-    /// delay. First success wins; the losers are cancelled.
-    /// Falls back to throwing only when every mirror fails.
-    private func fetchChunkHedged(
-        index: Int,
-        chunk: Range<Int64>,
-        candidates: [URL],
-        referer: String,
-        purpose: String
-    ) async throws -> (Int, Data) {
-        // Rotate the starting mirror per chunk so the segment's
-        // chunks spread across every CDN mirror immediately —
-        // without this all chunks pile onto the primary mirror
-        // and the backups sit idle until the hedge fires.
-        // Throughput-steered ordering: measured-fast hosts lead
-        // the race for most chunks. The per-chunk rotation is
-        // kept as a fallback offset ONLY while no host has any
-        // measurement yet (first chunks of a session) — after
-        // that, ordering comes from real fetch data.
-        let steered = BtrHostThroughput.shared.ordered(candidates)
-        let ordered: [URL]
-        if candidates.count > 1, steered == candidates {
-            let shift = index % candidates.count
-            ordered = Array(candidates[shift...]) + Array(candidates[..<shift])
-        } else {
-            ordered = steered
-        }
-        return try await withThrowingTaskGroup(of: (Int, Data).self) { race in
-            for (offset, url) in ordered.enumerated() {
-                race.addTask { [self] in
-                    if offset > 0 {
-                        try await Task.sleep(
-                            nanoseconds: Self.btrHedgeMs * 1_000_000 * UInt64(offset)
-                        )
-                        try Task.checkCancellation()
-                    }
-                    let outcome = try await self.fetchExactRange(
-                        url: url,
-                        range: chunk,
-                        referer: referer,
-                        purpose: purpose
-                    )
-                    // Feed the steering table even when this task
-                    // loses the race — a completed fetch is a valid
-                    // throughput sample for its host either way.
-                    BtrHostThroughput.shared.record(
-                        host: url.host ?? "",
-                        bytes: outcome.data.count,
-                        elapsedMs: outcome.elapsedMs
-                    )
-                    return (index, outcome.data)
-                }
-            }
-            defer { race.cancelAll() }
-            var lastError: Error = RangeFetchError.timedOut
-            while let result = await race.nextResult() {
-                switch result {
-                case .success(let winner):
-                    return winner
-                case .failure(let error):
-                    lastError = error
-                }
-            }
-            throw lastError
-        }
+    var prefersManualBTR: Bool {
+        let settings = BTRSettings(defaults: btrDefaults)
+        return settings.enabled && (settings.manualLimit ?? 1) > 1
     }
 
-    /// Fetch `byteRange` as N contiguous chunks, each issued to a
-    /// different CDN mirror from `[track.baseURL] + backupURLs`
-    /// round-robin, then splice the bodies in order and serve as
-    /// one 200 response — downstream-identical to the
-    /// single-stream path. On any chunk exhausting every mirror
-    /// we fall back to `serveSegmentSingleStream`.
+    func shouldAccelerateStall(_ prepared: PreparedPlayback) -> Bool {
+        let settings = BTRSettings(defaults: btrDefaults)
+        guard settings.enabled, settings.manualLimit == nil else { return false }
+        return prepared.video.index.fragments.contains { BTRSegmentPlan.canSplit($0.byteRange) }
+    }
+
+    /// Tie each group of Range tasks to the downstream client and playback
+    /// generation. Register before releasing the lock to avoid a stop/start race.
     private func serveSegmentViaBTR(
-        track: BiliDashSource.Track,
-        byteRange: Range<Int64>,
-        idx: Int,
-        kind: String,
-        referer: String,
-        connection: NWConnection,
-        connID: String
-    ) {
-        var candidates: [URL] = []
-        for url in [track.baseURL] + track.backupURLs where !candidates.contains(url) {
-            candidates.append(url)
-        }
-        guard !candidates.isEmpty else {
-            serveSegmentSingleStream(
-                track: track, byteRange: byteRange, idx: idx,
-                kind: kind, referer: referer,
-                connection: connection, connID: connID
-            )
-            return
-        }
-        let total = byteRange.upperBound - byteRange.lowerBound
-        let chunkCount = max(
-            1,
-            min(Self.btrThreads, Self.btrMaxChunks,
-                Int(total / Self.btrChunkBytes))
-        )
-        // Fast-start sizing: the first chunk is deliberately
-        // small (64 KB) so the streaming assembly below can put
-        // first bytes on the wire after a single short fetch
-        // instead of waiting for an even-share chunk. The rest
-        // of the range is spread evenly across the remaining
-        // chunks. With per-connection CDN throttling (~0.3 MB/s
-        // observed in the field) this cuts time-to-first-byte
-        // from seconds to well under one.
-        var chunks: [Range<Int64>] = []
-        chunks.reserveCapacity(chunkCount)
-        var cursor = byteRange.lowerBound
-        if chunkCount > 1 {
-            let firstSize = min(Int64(64 * 1024), total / Int64(chunkCount))
-            chunks.append(cursor..<(cursor + firstSize))
-            cursor += firstSize
-            let restTotal = byteRange.upperBound - cursor
-            let restCount = chunkCount - 1
-            let base = restTotal / Int64(restCount)
-            let rem = restTotal % Int64(restCount)
-            for i in 0..<restCount {
-                let size = base + (Int64(i) < rem ? 1 : 0)
-                chunks.append(cursor..<(cursor + size))
-                cursor += size
-            }
-        } else {
-            chunks.append(cursor..<byteRange.upperBound)
-        }
-        let startedAt = Date()
-        // Streaming assembly: send the response headers up-front
-        // (the total length is known), then write each chunk body
-        // in order as soon as it lands. AVPlayer sees first bytes
-        // after only chunk 0 completes instead of waiting for the
-        // slowest chunk of the set — under per-connection CDN
-        // throttling this is the difference between a 1-2s start
-        // and the 5s+ stall that tripped CoreMediaErrorDomain
-        // -12889 timeouts.
-        let sendGroup = DispatchGroup()
-        sendHeader(
-            connection: connection,
-            sendGroup: sendGroup,
-            status: 200,
-            contentType: "video/mp4",
-            contentLength: total,
-            connID: connID
-        )
-        Task { [weak self] in
-            guard let self else { return }
-            var failed: Error?
-            var sentBytes = 0
-            // The connection is owned by this handler end-to-end —
-            // the loopback client either reads everything or drops,
-            // and cancellation is serialized through the same
-            // closure chain — so the cross-task capture is race-free
-            // in practice even though NWConnection isn't Sendable.
-            nonisolated(unsafe) let downstream = connection
-            nonisolated(unsafe) let group_ = sendGroup
-            do {
-                // swiftlint:disable:next redundant_sendable_silencing
-                nonisolated(unsafe) let chunks_ = chunks
-                nonisolated(unsafe) let candidates_ = candidates
-                nonisolated(unsafe) let referer_ = referer
-                sentBytes = try await withThrowingTaskGroup(of: (Int, Data).self, returning: Int.self) { group in
-                    for (index, chunk) in chunks_.enumerated() {
-                        group.addTask { [self] in
-                            // Hedged racing: start the fetch on the
-                            // primary mirror, then — if it hasn't
-                            // landed within the hedge delay — fire a
-                            // duplicate at the backup mirror and use
-                            // whichever finishes first. CDN slowness
-                            // is per-connection and heavy-tailed
-                            // (field data: p50 165ms, p90 5.8s), so
-                            // cutting the tail matters far more than
-                            // the duplicate bandwidth costs.
-                            try await self.fetchChunkHedged(
-                                index: index,
-                                chunk: chunk,
-                                candidates: candidates_,
-                                referer: referer_,
-                                purpose: "segment[\(idx)] \(kind) chunk \(index)"
-                            )
-                        }
-                    }
-                    // Write in index order: out-of-order completions
-                    // wait in the buffer until every earlier chunk
-                    // has hit the wire, so the body stays contiguous.
-                    var buffer: [Int: Data] = [:]
-                    var nextIndex = 0
-                    var bytesWritten = 0
-                    while let (index, data) = try await group.next() {
-                        buffer[index] = data
-                        while let ordered = buffer.removeValue(forKey: nextIndex) {
-                            group_.enter()
-                            bytesWritten += ordered.count
-                            downstream.send(
-                                content: ordered,
-                                completion: .contentProcessed { _ in
-                                    group_.leave()
-                                }
-                            )
-                            nextIndex += 1
-                        }
-                    }
-                    return bytesWritten
+        track: BiliDashSource.Track, fragment: MediaFragment, idx: Int, kind: String,
+        referer: String, connection: NWConnection, connID: String, generation: UInt64
+    ) -> Bool {
+        guard BTRSegmentPlan.canSplit(fragment.byteRange) else { return false }
+        let settings = BTRSettings(defaults: btrDefaults)
+        guard settings.enabled, settings.manualLimit != 1 else { return false }
+        return lock.withLock {
+            guard generation == currentPrepGeneration, localContext == nil else { return false }
+            let state = btrTracks[track.baseURL] ?? BTRTrackState()
+            guard !state.failedSegments.contains(idx),
+                  let plan = BTRSegmentPlan(range: fragment.byteRange, settings: settings,
+                                            adaptive: state.adaptive) else { return false }
+            let mirrors = state.mirrors(active: activeUpstream(for: track), track: track)
+            let id = UUID()
+            connection.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .failed, .cancelled:
+                    let task = self?.lock.withLock { self?.btrJobs[id] }
+                    task?.cancel()
+                default: break
                 }
-            } catch {
-                failed = error
             }
-            if let failed {
-                diagLog(.playback,
-                        "LocalHLSProxyServer BTR streaming fetch failed mid-response",
-                        details: [
-                            "conn": connID,
-                            "kind": kind,
-                            "n": idx,
-                            "sentBytes": sentBytes,
-                            "error": "\(failed)"
-                        ])
-                // Headers are already on the wire, so we can't
-                // re-issue a clean single-stream fallback — the
-                // connection simply drops, AVPlayer retries the
-                // segment, and the next request can take the
-                // single-stream path if BTR keeps failing.
+            btrJobs[id] = Task { [self] in
+                defer { _ = lock.withLock { btrJobs.removeValue(forKey: id) } }
+                await withTaskCancellationHandler {
+                    await streamBTR(plan, mirrors: mirrors, track: track, fragment: fragment,
+                                    idx: idx, kind: kind, referer: referer, connection: connection,
+                                    connID: connID, generation: generation)
+                } onCancel: {
+                    connection.cancel()
+                }
+            }
+            return true
+        }
+    }
+
+    private func streamBTR(
+        _ plan: BTRSegmentPlan, mirrors: BTRMirrors, track: BiliDashSource.Track,
+        fragment: MediaFragment, idx: Int, kind: String, referer: String,
+        connection: NWConnection, connID: String, generation: UInt64
+    ) async {
+        let started = ContinuousClock.now
+        let key = track.baseURL
+        let expectedSize = cachedSegmentIndex(for: track)?.upstreamFileSize
+        var sentBytes = 0
+        do {
+            try await plan.stream(mirrors: mirrors) { [self] url, range in
+                try Task.checkCancellation()
+                guard currentPrepGenerationValue() == generation else { throw CancellationError() }
+                do {
+                    let start = Date()
+                    guard let session = lock.withLock({ prepSession }) else { throw CancellationError() }
+                    var request = Self.makeRangeRequest(url: url, range: range, referer: referer)
+                    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                    let data = try await BTRRangeTransfer.fetch(
+                        request, range: range, fileSize: expectedSize, session: session
+                    )
+                    try Task.checkCancellation()
+                    if range.lowerBound == fragment.byteRange.lowerBound,
+                       let prefix = fragment.startPrefixHex, !prefix.isEmpty,
+                       Self.hexPrefix(data, count: 16) != prefix {
+                        throw RangeFetchError.invalidResponse
+                    }
+                    lock.withLock {
+                        guard generation == currentPrepGeneration else { return }
+                        btrTracks[key, default: BTRTrackState()].record(
+                            url: url, bytes: data.count, elapsedMs: elapsedMilliseconds(since: start)
+                        )
+                    }
+                    return data
+                } catch {
+                    try Task.checkCancellation()
+                    lock.withLock {
+                        guard generation == currentPrepGeneration else { return }
+                        btrTracks[key, default: BTRTrackState()].failed(url: url)
+                        if plan.automatic, case RangeFetchError.unexpectedStatus(let code) = error,
+                           code == 412 || code == 429 {
+                            btrTracks[key]?.adaptive.backOff()
+                        }
+                    }
+                    throw error
+                }
+            } write: { [self] data in
+                guard generation == currentPrepGenerationValue() else { throw CancellationError() }
+                // Do not commit a 200 until the first contiguous piece has
+                // passed validation. Await each write for backpressure.
+                if sentBytes == 0 {
+                    let header = httpHeaderData(status: 200, contentType: "video/mp4",
+                                                contentLength: Int64(fragment.byteRange.count))
+                    try await Self.sendBTR(header, to: connection)
+                }
+                try await Self.sendBTR(data, to: connection)
+                sentBytes += data.count
+                addStreamedBytes(data.count)
+            }
+            let elapsed = started.duration(to: .now).components
+            let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            lock.withLock {
+                guard plan.automatic, generation == currentPrepGeneration else { return }
+                btrTracks[key, default: BTRTrackState()].adaptive.record(
+                    elapsed: seconds, duration: fragment.duration, connections: plan.connections
+                )
+            }
+            if Self.requestMetadataLogEnabled {
+                diagLog(.playback, "BTR segment delivered", details: [
+                    "conn": connID, "connections": plan.connections, "chunks": plan.chunks.count,
+                    "automatic": plan.automatic, "bytes": sentBytes, "elapsedMs": Int(seconds * 1000)
+                ])
+            }
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError), !(error is NWError) else {
                 connection.cancel()
                 return
             }
-            sendGroup.notify(queue: .global()) { [weak self] in
-                guard let self else { return }
-                if Self.requestMetadataLogEnabled {
-                    diagLog(.playback,
-                            "LocalHLSProxyServer /segment streamed via BTR",
-                            details: [
-                                "conn": connID,
-                                "kind": kind,
-                                "n": idx,
-                                "chunks": chunks.count,
-                                "mirrors": candidates.count,
-                                "bytes": sentBytes,
-                                "elapsedMs": self.elapsedMilliseconds(since: startedAt)
-                            ])
-                }
-                connection.cancel()
+            // Once bytes are on the wire a second header would corrupt the
+            // response. Ensure AVPlayer's retry uses a single stream instead.
+            let recovered = lock.withLock {
+                guard generation == currentPrepGeneration, !Task.isCancelled else { return false }
+                btrTracks[key, default: BTRTrackState()].failedSegments.insert(idx)
+                guard sentBytes == 0 else { return false }
+                serveSegmentSingleStream(track: track, byteRange: fragment.byteRange, idx: idx,
+                                         kind: kind, referer: referer, connection: connection, connID: connID)
+                return true
             }
+            diagLog(.playback, "BTR falling back to single stream", details: [
+                "conn": connID, "kind": kind, "n": idx, "sentBytes": sentBytes,
+                "reason": String(describing: error)
+            ])
+            if recovered { return }
         }
+        connection.cancel()
     }
 
-    /// Fan `chunks` across `candidates` round-robin; each chunk
-    /// retries on the next mirror before failing the whole fetch.
-    /// Parts land out of order in the task group and are spliced
-    /// back into index order — same as BTR's reassembly.
-    private func btrFetchChunks(
-        chunks: [Range<Int64>],
-        candidates: [URL],
-        referer: String,
-        purpose: String
-    ) async throws -> Data {
-        var parts = [Data?](repeating: nil, count: chunks.count)
-        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
-            for (index, chunk) in chunks.enumerated() {
-                group.addTask { [self] in
-                    var lastError: Error = RangeFetchError.timedOut
-                    for attempt in 0..<candidates.count {
-                        let url = candidates[(index + attempt) % candidates.count]
-                        do {
-                            let outcome = try await self.fetchExactRange(
-                                url: url,
-                                range: chunk,
-                                referer: referer,
-                                purpose: "\(purpose) chunk \(index)"
-                            )
-                            return (index, outcome.data)
-                        } catch {
-                            lastError = error
-                        }
-                    }
-                    throw lastError
-                }
-            }
-            for try await (index, data) in group {
-                parts[index] = data
-            }
+    private static func sendBTR(_ data: Data, to connection: NWConnection) async throws {
+        try Task.checkCancellation()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
         }
-        var body = Data()
-        body.reserveCapacity(
-            chunks.reduce(0) { $0 + Int($1.upperBound - $1.lowerBound) }
-        )
-        for part in parts {
-            guard let part else { throw RangeFetchError.timedOut }
-            body.append(part)
-        }
-        return body
     }
 
     /// Proxy a single segment request.  AVPlayer issues
@@ -4248,13 +4016,13 @@ fileprivate func proxySegmentRange(
         // touch fires after the response, on a background
         // Task, so the segment delivery itself stays on
         // the fast path.
-        if let (bvid, cid, qn) = currentIdentity(),
+        if let key = currentCacheKey(for: source),
            let kind = kindForUpstream(upstream, in: source),
            let absRange = absoluteByteRange(
                 mode: mode, params: params, clientRange: clientRange
            ),
            let hit = tryLocalSegment(
-                bvid: bvid, qn: qn, cid: cid, kind: kind,
+                key: key, kind: kind,
                 absRange: absRange
            ) {
             diagLog(.playback,
@@ -4267,7 +4035,7 @@ fileprivate func proxySegmentRange(
                         "bytes": hit.data.count,
                         "fileSize": hit.totalSize
                     ])
-            touchPrefetchEntry(bvid: bvid, qn: qn, cid: cid)
+            touchPrefetchEntry(key: key)
             respondLocalSegment(
                 connection: connection, mode: mode,
                 absRange: absRange, totalSize: hit.totalSize,
@@ -4291,7 +4059,6 @@ fileprivate func proxySegmentRange(
         // stream.  When it asks for the whole resource (no
         // Range), we MUST return `200 OK` with the full body.
         var contentRangeShift: Int64?
-        var passContentRange = false
         switch mode {
         case .passthrough:
             // Forward Range if AVPlayer sent one (it does for
@@ -4299,7 +4066,6 @@ fileprivate func proxySegmentRange(
             // safe.
             if let range = clientRange {
                 upstreamReq.setValue(range, forHTTPHeaderField: "Range")
-                passContentRange = true
             }
         case .initRange:
             // `/init` is a *logical* sub-resource that covers
@@ -4465,7 +4231,7 @@ fileprivate func proxySegmentRange(
             mode: mode.logName,
             clientSentRange: clientRange != nil,
             contentRangeShift: contentRangeShift,
-            passContentRange: passContentRange,
+            isWholeResource: mode == .initRange,
             connID: connID,
             rangeStart: reqStart,
             rangeEnd: reqEnd
@@ -4816,7 +4582,7 @@ fileprivate func proxySegmentRange(
             throw URLError(.badURL)
         }
         let manifestRequest = req
-        let session = prepSession ?? Self.makePrepSession()
+        let session = lock.withLock { prepSession } ?? Self.makePrepSession()
         let (data, response) = try await raceWithDeadline(
             seconds: 5.0,
             label: "live-manifest"
@@ -4964,7 +4730,7 @@ fileprivate func proxySegmentRange(
             upstreamReq.setValue(range, forHTTPHeaderField: "Range")
         }
         let liveSegmentRequest = upstreamReq
-        let session = prepSession ?? Self.makePrepSession()
+        let session = lock.withLock { prepSession } ?? Self.makePrepSession()
         // PR-C Task 4: explicit `[weak self]` so the @Sendable
         // Task closure doesn't capture a strong reference to
         // this non-MainActor final class.  `upstreamReq`,
@@ -5140,16 +4906,10 @@ fileprivate func proxySegmentRange(
     /// diagnostic dump will show `source: local` vs
     /// `source: upstream`.
     private func tryLocalSegment(
-        bvid: String,
-        qn: Int,
-        cid: Int64,
-        kind: PrefetchKind,
+        key: String, kind: PrefetchKind,
         absRange requestedRange: Range<Int64>
     ) -> (data: Data, totalSize: Int64)? {
         var absRange = requestedRange
-        let key = PlaybackPrefetchManager.cacheKey(
-            bvid: bvid, qn: qn, cid: cid
-        )
         let dir = PlaybackPrefetchManager.shared.cacheDirectory
             .appendingPathComponent(key, isDirectory: true)
         let filename = (kind == .video) ? "video.m4s" : "audio.m4s"
@@ -5196,6 +4956,12 @@ fileprivate func proxySegmentRange(
             }
             return nil
         }
+        let expectedSize = lock.withLock { () -> Int64? in
+            guard let dash = currentPlayback?.dash,
+                  let track = (kind == .video ? dash.video : dash.audio) else { return nil }
+            return trackSegmentIndex[track.baseURL]?.upstreamFileSize
+        }
+        if let expectedSize, totalSize != expectedSize { return nil }
         // The cache file may still be mid-write from a
         // concurrent prefetch.  Only serve a range the file
         // fully covers — clamping would hand AVPlayer a
@@ -5224,7 +4990,7 @@ fileprivate func proxySegmentRange(
             // serving a truncated payload).
             guard let data = try handle.read(
                 upToCount: Int(clamped.count)
-            ) else { return nil }
+            ), data.count == clamped.count else { return nil }
             return (data: data, totalSize: totalSize)
         } catch {
             return nil
@@ -5259,17 +5025,13 @@ fileprivate func proxySegmentRange(
         )
     }
 
-    /// **PR-C (Phase 2)**: read the current prefetch
-    /// identity (bvid + cid + qn) under the proxy's lock.
-    /// Returns `nil` for any of the three missing — caller
-    /// falls through to the B站 Range path.
-    private func currentIdentity() -> (bvid: String, cid: Int64, qn: Int)? {
-        lock.lock(); defer { lock.unlock() }
-        guard let bvid = currentBvid,
-              let cid = currentCid,
-              let qn = currentQn
-        else { return nil }
-        return (bvid, cid, qn)
+    private func currentCacheKey(for source: BiliDashSource) -> String? {
+        lock.withLock {
+            guard let bvid = currentBvid, let cid = currentCid, let qn = currentQn,
+                  currentPlayback?.dash?.video.baseURL == source.video.baseURL,
+                  let codecs = PlaybackPrefetchManager.codecKey(for: source) else { return nil }
+            return PlaybackPrefetchManager.cacheKey(bvid: bvid, qn: qn, cid: cid, codecs: codecs)
+        }
     }
 
     /// **PR-C (Phase 2)**: map an upstream URL back to a
@@ -5358,11 +5120,9 @@ fileprivate func proxySegmentRange(
     /// eviction order, not correctness.  Fire-and-forget
     /// so the segment response doesn't wait on the actor
     /// hop.
-    private func touchPrefetchEntry(bvid: String, qn: Int, cid: Int64) {
+    private func touchPrefetchEntry(key: String) {
         Task.detached(priority: .background) {
-            _ = await PlaybackPrefetchManager.shared.entryAndTouch(
-                bvid: bvid, qn: qn, cid: cid
-            )
+            _ = await PlaybackPrefetchManager.shared.entryAndTouch(key: key)
         }
     }
 
@@ -5525,7 +5285,7 @@ fileprivate func proxySegmentRange(
 
     fileprivate func addStreamedBytes(_ count: Int) {
         lock.lock()
-        byteCount += Int64(count)
+        streamedByteCount += Int64(count)
         lock.unlock()
     }
 
@@ -5783,7 +5543,7 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
     /// `Content-Range` header.
     private let clientSentRange: Bool
     private let contentRangeShift: Int64?
-    private let passContentRange: Bool
+    private let isWholeResource: Bool
     private let sendGroup = DispatchGroup()
     private let delegateQueue: OperationQueue
 
@@ -5859,7 +5619,7 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
         mode: String,
         clientSentRange: Bool,
         contentRangeShift: Int64?,
-        passContentRange: Bool,
+        isWholeResource: Bool,
         connID: String,
         rangeStart: Int64?,
         rangeEnd: Int64?
@@ -5878,7 +5638,7 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
         self.mode = mode
         self.clientSentRange = clientSentRange
         self.contentRangeShift = contentRangeShift
-        self.passContentRange = passContentRange
+        self.isWholeResource = isWholeResource
         self.connID = connID
         self.rangeStart = rangeStart
         self.rangeEnd = rangeEnd
@@ -6087,29 +5847,14 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
     /// agent / host we already validated are preserved.
     private func shiftedRequest(startingAt offset: Int64) -> URLRequest {
         var newRequest = request
+        newRequest.url = upstream
         guard offset > 0 else { return newRequest }
-        let originalRange = request.value(forHTTPHeaderField: "Range")
-        let newRange: String
-        if let originalRange,
-           let shifted = LocalHLSProxyServer.shiftedRangeHeader(
-                originalRange, by: offset
-           ) {
-            // Original was `bytes=start-end` or
-            // `bytes=start-` — shift the start by
-            // `bytesReceivedFromUpstream` so the next
-            // attempt asks for the bytes we have not yet
-            // received.
-            newRange = shifted
-        } else {
-            // Original had no Range header (we asked for
-            // the whole file).  Switch to a Range request
-            // starting at `offset` so the CDN does not
-            // resend the bytes the downstream already has.
-            newRange = LocalHLSProxyServer.httpRangeHeader(
-                offset: offset, end: nil
-            )
-        }
-        newRequest.setValue(newRange, forHTTPHeaderField: "Range")
+        // A retry continues the same response, so only the start moves.
+        let end = rangeEnd == Int64.max ? nil : rangeEnd
+        newRequest.setValue(
+            LocalHLSProxyServer.httpRangeHeader(offset: (rangeStart ?? 0) + offset, end: end),
+            forHTTPHeaderField: "Range"
+        )
         return newRequest
     }
 
@@ -6210,95 +5955,25 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
         if (500...599).contains(http.statusCode) {
             cancelledForRetry = true
             completionHandler(.cancel)
-            // CDN failover: a 5xx from the upstream is the
-            // signal the host is degraded.  Move the cursor
-            // forward so the next playlist emission uses the
-            // backup.  The task captures `upstream` at
-            // construction time — that's the URL we just got
-            // the 5xx from, which is enough for the helper to
-            // resolve the parent track and bump the cursor.
-            // No-op if we're already at the end of the backup
-            // list for this track.  `server` was already
-            // unwrapped by the `guard let server, let http = ...`
-            // at the top of this branch, so we call through
-            // directly — re-binding with `if let` would shadow
-            // the local with the same name and produce a
-            // "must have Optional type" error.
             server.markUpstreamFailed(url: upstream)
             if upstreamAttempt < Self.maxRetries {
-                // Still have retries left — wait for a
-                // fresh upstream attempt with the Range
-                // shifted by `bytesReceivedFromUpstream`,
-                // then write its response to the same
-                // downstream socket that is still waiting.
-                scheduleRetry(
-                    reason: "5xx: \(http.statusCode)",
-                    attempt: upstreamAttempt + 1
-                )
-                return
+                upstream = server.reboundUpstream(after: upstream) ?? upstream
+                scheduleRetry(reason: "5xx: \(http.statusCode)", attempt: upstreamAttempt + 1)
+            } else {
+                finishWithError(reason: "upstream HTTP \(http.statusCode)")
             }
-            // Retries exhausted — send a clean 502 to
-            // AVPlayer so its parser sees a valid HTTP
-            // response (not a 206 wrapping a 5xx body),
-            // then tear down.
-            server.sendHeader(
-                connection: connection,
-                sendGroup: sendGroup,
-                status: 502,
-                contentType: "application/json",
-                contentLength: nil,
-                connID: connID
-            )
-            didSendHeader = true
-            diagLog(.network,
-                    "Upstream segment error",
-                    details: [
-                        "mode": mode,
-                        "attempts": Self.maxRetries + 1,
-                        "error": "5xx: \(http.statusCode)"
-                    ])
-            finishWhenSendsDrain()
             return
         }
-        didSendHeader = true
         var extraHeaders: [String: String] = ["Accept-Ranges": "bytes"]
         let upstreamContentRange = http.value(forHTTPHeaderField: "Content-Range")
 
-        // Decide downstream status.  AVPlayer's strict rule:
-        //   - if the client sent `Range: bytes=…`, the response
-        //     MUST be `206 Partial Content` with a matching
-        //     `Content-Range` header.  Anything else and the
-        //     stream is abandoned.
-        //   - if the client did not send Range, the response
-        //     MUST be `200 OK` with the full body.  Returning
-        //     206 here is also legal but `Content-Range` must
-        //     match, so we play it safe with 200.
-        // `/init` and `/media` are *logical* sub-resources of
-        // the upstream m4s file, but from the client's
-        // perspective they look like whole documents — so when
-        // the client does NOT send Range we answer `200`, and
-        // when it DOES send Range we answer `206` with a
-        // `Content-Range` that has been shifted down to the
-        // sub-resource's byte coordinates.
-        //
-        // NOTE: `/init` and `/media` are NOT symmetric:
-        //   * `/init` is a *logical* sub-resource — AVPlayer
-        //     never asks for a Range on it, and the body is
-        //     the init bytes in their entirety. 200 OK +
-        //     Content-Length is correct.
-        //   * `/media` is a *partial* sub-resource — its
-        //     body is a slice of the upstream file (init
-        //     bytes are served separately by `/init`).
-        //     Even when the single-segment playlist
-        //     fallback is in effect and AVPlayer does not
-        //     send a Range, the HTTP contract is still
-        //     206 + Content-Range, because the resource is
-        //     a slice of a larger file.  Returning 200
-        //     here makes AVPlayer RST the socket
-        //     (NWError 54) and/or blacklist the track.
-        let isInitSubResource = (mode == "init")
+        // An HLS /segment URL represents just one SIDX fragment. Its
+        // CDN byte offset is private to the proxy. Forwarding that 206
+        // as-is makes CoreMedia reject a seek with -12939.
         let status: Int
-        if clientSentRange {
+        if !(200..<300).contains(http.statusCode) {
+            status = http.statusCode
+        } else if clientSentRange {
             // Client asked for a byte range — MUST be 206.
             status = 206
             if let shift = contentRangeShift,
@@ -6320,11 +5995,7 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
                 // coordinates.
                 extraHeaders["Content-Range"] = upstreamContentRange
             }
-        } else if isInitSubResource {
-            // `/init` (no client Range): serve the upstream's
-            // 206 body as a flat `200 OK` resource.  Drop
-            // `Content-Range` so AVPlayer treats the body as
-            // a complete sub-resource.
+        } else if isWholeResource && http.statusCode == 206 {
             status = 200
         } else {
             // `/media` (no client Range) and `/seg` (no client
@@ -6372,76 +6043,35 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
         // make AVPlayer kill the socket.
         let (rangeStart, rangeEnd, rangeTotal) = LocalHLSProxyServer
             .parseContentRangeHeader(upstreamContentRange ?? "")
-        let computed: Int64 = (rangeStart >= 0 && rangeEnd >= rangeStart)
+        let computed: Int64 = (rangeStart >= 0 && rangeEnd >= rangeStart && rangeEnd < Int64.max)
             ? (rangeEnd - rangeStart + 1)
             : -1
 
-        // **PR-A Group 3 (item 8, D6)**: when we requested a
-        // Range from upstream and got a 206 response, the
-        // upstream's Content-Range MUST match what we asked
-        // for.  If it doesn't (buggy upstream, CDN race, etc.)
-        // returning the wrong slice to AVPlayer produces
-        // decode errors and silent stalls.  Reject with 502 —
-        // do NOT auto-retry, since retrying the same request
-        // against the same upstream will hit the same bug
-        // (per D6: avoid amplifying buggy upstreams).
-        //
-        // **Build 250 fix**: on a retry, the upstream request
-        // is shifted by `bytesReceivedFromUpstream` so the
-        // CDN hands us the bytes the previous attempt already
-        // lost.  The 206 Content-Range we expect back is
-        // therefore the ORIGINAL request's start + that
-        // offset, not the original start.  Without this
-        // shift the retry path produced a spurious
-        // `content_range_mismatch` 502 even though the
-        // upstream was correctly answering the shifted
-        // request (diagnostic build 250: expected
-        // 24153788-25806548, actual 25266620-26919380 — a
-        // delta of 1112832 that exactly matched the logged
-        // `bytesReceived`).
-        if let reqStart = self.rangeStart, let reqEnd = self.rangeEnd,
-           http.statusCode == 206,
-           rangeStart >= 0, rangeEnd >= rangeStart {
-            // Both ends shift by the retry offset: see
-            // `shiftedRequest(startingAt:)` which builds the
-            // new Range header from the original range and the
-            // `bytesReceivedFromUpstream` delta.
-            let shift = bytesReceivedFromUpstream
-            let expectedStart = reqStart + shift
-            let expectedEnd = reqEnd + shift
-            if rangeStart != expectedStart || rangeEnd != expectedEnd {
+        if let start = self.rangeStart, let end = self.rangeEnd,
+           (200..<300).contains(http.statusCode) {
+            let expectedStart = start + bytesReceivedFromUpstream
+            let expectedEnd = end == Int64.max && rangeTotal > 0 ? rangeTotal - 1 : end
+            guard http.statusCode == 206, rangeStart == expectedStart,
+                  rangeEnd >= rangeStart, expectedEnd == Int64.max || rangeEnd == expectedEnd,
+                  contentLength == nil || contentLength == computed else {
                 diagLog(.playback, "content_range_mismatch", details: [
-                    "conn": connID,
-                    "mode": mode,
-                    "path": upstream.path,
+                    "conn": connID, "mode": mode,
                     "expected": "\(expectedStart)-\(expectedEnd)",
-                    "actual": "\(rangeStart)-\(rangeEnd)",
-                    "total": rangeTotal,
-                    "retryOffset": bytesReceivedFromUpstream
+                    "actual": "\(rangeStart)-\(rangeEnd)"
                 ])
-                // **PR-B D2**: mirror the 5xx exhaustion path
-                // above.  Without `didSendHeader = true` AND
-                // `finishWhenSendsDrain()` here, a late
-                // `didReceive data` callback (URLSession's
-                // `.cancel` is asynchronous) could slip past
-                // the `!didSendHeader` guard in `didReceive
-                // data` and synthesise a 200 header for a
-                // socket we have already decided to fail.
-                cancelledForRangeMismatch = true   // **D3**: guards late data callbacks
-                server.sendHeader(
-                    connection: connection,
-                    sendGroup: sendGroup,
-                    status: 502,
-                    contentType: "application/json",
-                    contentLength: nil,
-                    connID: connID
-                )
-                didSendHeader = true
-                finishWhenSendsDrain()
+                cancelledForRangeMismatch = true
+                finishWithError(reason: "invalid upstream byte range")
                 completionHandler(.cancel)
                 return
             }
         }
+        // After a partial transport failure the client already has its
+        // HTTP header. Only append the verified remainder of the body.
+        if didSendHeader {
+            completionHandler(http.statusCode == 206 ? .allow : .cancel)
+            return
+        }
+        didSendHeader = true
         let upstreamCL: Int64 = http.expectedContentLength >= 0
             ? http.expectedContentLength
             : -1

@@ -1,5 +1,4 @@
 import SwiftUI
-import DesignSystem
 
 @MainActor
 final class ProfileViewModel: ObservableObject {
@@ -42,13 +41,7 @@ struct ProfileSettingsView: View {
     let repository: PaladalaRepository
     @StateObject private var profileModel = ProfileViewModel()
     @AppStorage("paladala.themeMode") private var themeMode: ThemeMode = .system
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
-    @AppStorage("paladala.designVariant") private var designVariant: DesignVariant = .iosNative
-    /// 5-level glass intensity: 無玻璃 / 超薄玻璃 / 毛玻璃 /
-    /// 厚玻璃 / 液體玻璃 (iOS 26+). Stored as the raw case name;
-    /// `GlassStyle` maps it onto the material ladder.
-    @AppStorage("paladala.glassStyle") private var glassStyleRaw = GlassStyle.liquid.rawValue
-    @State private var glassLevel = Double(GlassStyle.liquid.level)
+    @State private var showingOnboarding = false
     @AppStorage("paladala.danmakuEnabled") private var danmakuEnabled = true
     @AppStorage("paladala.backgroundAudio") private var backgroundAudio = false
     /// When `true` (default), navigating away from a playing
@@ -57,8 +50,8 @@ struct ProfileSettingsView: View {
     /// the controller tears down immediately so the audio
     /// stops and no floating window is left behind. Read by
     @AppStorage("paladala.autoPlayNext") private var autoPlayNext: Bool = false
-    @AppStorage("paladala.btrEnabled") private var btrEnabled = true
-    @AppStorage("paladala.btrThreads") private var btrThreads = 0
+    @AppStorage(BTRSettings.enabledKey) private var btrEnabled = true
+    @AppStorage(BTRSettings.threadsKey) private var btrThreads = 0
     /// iCloud sync toggle stub. Defaults to `false` because the
     /// CloudKit / `NSUbiquitousKeyValueStore` plumbing does not
     /// exist yet — the toggle is rendered disabled with a
@@ -88,6 +81,9 @@ struct ProfileSettingsView: View {
 
     var body: some View {
         listContent
+            .fullScreenCover(isPresented: $showingOnboarding) {
+                OnboardingView { showingOnboarding = false }
+            }
     }
 
     @ViewBuilder
@@ -155,48 +151,7 @@ struct ProfileSettingsView: View {
                         value: newValue.rawValue
                     )
                 }
-                // 玻璃風格 — 5-step ladder (無玻璃 → 液體玻璃)
-                // applied live to every surface.  Sliders like
-                // this are the same pattern Apple's own Settings
-                // uses for intensity controls.
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("玻璃風格")
-                        Spacer()
-                        Text(GlassStyle(level: Int(glassLevel.rounded())).title)
-                            .foregroundStyle(.secondary)
-                    }
-                    // Continuous slider — no stepped snapping. The
-                    // effective glass level is the nearest of the 5
-                    // rungs (rounded), so dragging feels smooth while
-                    // the applied style still lands on a real tier.
-                    Slider(value: $glassLevel, in: 0...4)
-                        .onChange(of: glassLevel) { _, newValue in
-                            let style = GlassStyle(level: Int(newValue.rounded()))
-                            glassStyleRaw = style.rawValue
-                            ICloudSync.shared.mirror(
-                                key: "paladala.glassStyle",
-                                value: style.rawValue
-                            )
-                        }
-                        .onAppear {
-                            glassLevel = Double(
-                                (GlassStyle(rawValue: glassStyleRaw) ?? .liquid).level
-                            )
-                        }
-                    HStack {
-                        Text("無")
-                        Spacer()
-                        Text("液體玻璃")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                }
-                if !GlassStyle.liquidAvailable {
-                    Text("液體玻璃需要 iOS 26 或以上。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                GlassStylePicker(showsPreview: true)
             }
 
             Section("播放設定") {
@@ -221,15 +176,6 @@ struct ProfileSettingsView: View {
                 // next-up card surfaced in the player overlay's
                 // last-30s phase.
                 Toggle("自動播放下一集", isOn: $autoPlayNext)
-                // Keep the floating mini-player when the user
-                // navigates away from a playing video. Default
-                // on. Disabling tears the controller down on
-                // `VideoDetailView.onDisappear` instead.
-                Toggle("線程撕裂加速", isOn: $btrEnabled)
-                if btrEnabled {
-                    Stepper("並行線程：\(btrThreads == 0 ? "自動" : "\(btrThreads)")",
-                            value: $btrThreads, in: 0...8)
-                }
             }
 
             Section {
@@ -268,7 +214,7 @@ struct ProfileSettingsView: View {
                          destination: URL(string: UIApplication.openSettingsURLString)!)
                         .font(.caption2)
                 } else {
-                    Text("開啟後，主題、介面設計、彈幕與後臺音訊會同步到登入了同一 Apple ID 的其他裝置。")
+                    Text("開啟後，主題、玻璃強度、彈幕與後臺音訊會同步到登入了同一 Apple ID 的其他裝置。")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -283,6 +229,15 @@ struct ProfileSettingsView: View {
             }
 
             Section("外掛中心") {
+                NavigationLink {
+                    BTRSettingsView()
+                } label: {
+                    PluginRow(
+                        title: "BTR 多連線加速",
+                        subtitle: btrStatus,
+                        symbol: "bolt.horizontal.circle"
+                    )
+                }
                 NavigationLink {
                     SponsorBlockSettingsView()
                 } label: {
@@ -313,9 +268,7 @@ struct ProfileSettingsView: View {
 
             Section {
                 Button {
-                    withAnimation {
-                        UserDefaults.standard.set(false, forKey: "paladala.didOnboard")
-                    }
+                    showingOnboarding = true
                 } label: {
                     Label("重新檢視引導", systemImage: "questionmark.circle")
                 }
@@ -445,8 +398,7 @@ struct ProfileSettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("我的")
-        .navigationBarTitleDisplayMode(.large)
+        .paladalaTabTitle(.profile)
         .task(id: authStore.activeAccount?.mid) {
             if let mid = authStore.activeAccount?.mid {
                 await profileModel.loadStats(mid: mid, repository: repository)
@@ -463,6 +415,12 @@ struct ProfileSettingsView: View {
             // concurrent launch-time fetch is no-op-ed.
             await authStore.refreshActiveAccountVip()
         }
+    }
+
+    private var btrStatus: String {
+        guard btrEnabled else { return "已關閉" }
+        guard btrThreads != 0 else { return "已開啟 · 自動" }
+        return "已開啟 · 手動，最多 \(BTRSettings.clampedManualCount(btrThreads)) 條連線"
     }
 
     @ViewBuilder
@@ -550,7 +508,7 @@ struct ProfileSettingsView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .paladalaButton(prominent: true)
             .controlSize(.large)
         }
         .padding(.vertical, 8)

@@ -23,19 +23,11 @@ import Combine
 /// `Application Support/Paladala/log.jsonl`.  Each line is a JSON
 /// object — see the private `LogEntry` below.  On every `log()` we
 /// append the new entry to the same file via a serial dispatch
-/// queue, so the file survives app restarts and force-quits.  At
-/// every rehydrate we prune entries older than 24 h (user-decided
-/// retention).
+/// queue, so the file survives app restarts and force-quits.
+/// Rehydration takes up to 500 valid entries from the past 24 h.
 @MainActor
 final class DiagnosticLogger: ObservableObject {
-    // PR-C Task 5: `nonisolated` so the global `diagLog(...)`
-    // helper can reach `.shared` from any isolation domain
-    // (URLSession callbacks, AVPlayer notifications, the
-    // diagnostic report's own `bpLog` tail).  The init runs
-    // a `Task.detached` to rehydrate disk state, but the
-    // reference itself is established synchronously the
-    // first time it's touched.
-    nonisolated static let shared = DiagnosticLogger()
+    nonisolated static let shared = DiagnosticLogger(logFileURL: defaultLogFileURL)
 
     enum Category: String, CaseIterable {
         // 5 original categories.  Existing call sites in
@@ -91,100 +83,99 @@ final class DiagnosticLogger: ObservableObject {
     }
 
     @Published private(set) var events: [Event] = []
-    /// In-memory ring buffer cap.  The on-disk JSONL keeps 24 h
-    /// of history regardless of this number; the cap is just to
-    /// stop the SwiftUI list from being scrolled through
-    /// thousands of rows.
-    private let maxEvents = 500
-    private let lock = NSLock()
-    /// Serial queue for disk writes.  Keeps the in-memory
-    /// @Published update on the main thread (cheap) and the
-    /// file append off it (file I/O can stall).
-    private let diskQueue = DispatchQueue(
-        label: "Paladala.diaglog.disk", qos: .utility
-    )
-    /// `nonisolated` so the ioQueue / diskQueue async
-    /// closures (which run on a background `DispatchQueue`)
-    /// can capture the path without an actor hop.  The
-    /// value is derived from `Caches` and never changes
-    /// after process start.
-    nonisolated private static let logFilePath: String = {
+    private var hasClearedHistory = false
+    private let diskQueue: DispatchQueue
+    private let logFileURL: URL
+    nonisolated private static let maxEvents = 500
+    nonisolated private static let retentionInterval: TimeInterval = 24 * 3600
+    nonisolated private static let defaultLogFileURL: URL = {
         let support = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first!
         // Keep the storage directory stable so existing diagnostic history
         // survives the user-facing Paladala rename.
-        let dir = support.appendingPathComponent("Paladala", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true
-        )
-        return dir.appendingPathComponent("log.jsonl").path
+        return support.appendingPathComponent("Paladala", isDirectory: true)
+            .appendingPathComponent("log.jsonl")
     }()
-    /// `TimeInterval` is a `Double` — a Sendable value
-    /// type.  Marked `nonisolated` so the
-    /// `loadEventsFromDisk()` (also nonisolated) can read
-    /// it from the rehydration background Task.
-    nonisolated private static let retentionInterval: TimeInterval = 24 * 3600
 
-    /// `nonisolated` so the singleton's `static let shared`
-    /// initialiser can run from any isolation domain.  The
-    /// body is a single `Task.detached` whose closure
-    /// captures `self` weakly and is itself non-isolated.
-    nonisolated private init() {
-        // Defer disk read to avoid blocking init (which may be on the
-        // main thread).  Events start empty; the background read
-        // populates them once it finishes.
-        //
-        // PR-C Task 3: detached read on a background priority,
-        // then `applyRehydrated` (a @MainActor helper) for the
-        // @Published assignment. The `diskQueue` is no longer
-        // needed for this one call site, but the disk-append
-        // path still uses it — see `appendToDisk(event:)` —
-        // so we keep the queue for that until task 4 retires
-        // the last reference.
-        Task.detached(priority: .utility) { [weak self] in
+    nonisolated init(
+        logFileURL: URL,
+        diskQueue: DispatchQueue = DispatchQueue(label: "Paladala.diaglog.disk", qos: .utility)
+    ) {
+        self.logFileURL = logFileURL
+        self.diskQueue = diskQueue
+        // Queue the read before callers can append to or delete this file.
+        diskQueue.async { [weak self] in
             guard let self else { return }
-            let rehydrated = self.loadEventsFromDisk()
-            await self.applyRehydrated(rehydrated)
+            let entries = Self.loadEventsFromDisk(at: logFileURL)
+            DispatchQueue.main.async {
+                self.applyRehydrated(entries)
+            }
         }
     }
 
-    /// Main-actor helper for the rehydration completion. Split out
-    /// so the `Task.detached` body in `init()` can `await` a typed
-    /// actor-isolated method instead of building a `MainActor.run`
-    /// closure inline. Called exactly once during `init()`.
-    @MainActor
-    private func applyRehydrated(_ rehydrated: [Event]) {
-        self.events = rehydrated
-    }
-
-    /// Load events from the on-disk JSONL.  Pure read against
-    /// the file system — no MainActor state touched.  Marked
-    /// `nonisolated` so the `Task.detached` rehydration closure
-    /// in `init()` can call it from its background context.
-    nonisolated private func loadEventsFromDisk() -> [Event] {
-        guard FileManager.default.fileExists(atPath: Self.logFilePath) else { return [] }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.logFilePath)),
-              let str = String(data: data, encoding: .utf8) else { return [] }
-        let cutoff = Date().addingTimeInterval(-Self.retentionInterval)
-        var rehydrated: [Event] = []
-        for line in str.split(separator: "\n") {
-            guard let lineData = line.data(using: .utf8),
-                  let entry = try? JSONDecoder().decode(LogEntry.self, from: lineData),
-                  entry.timestamp >= cutoff else { continue }
-            guard let category = Category(rawValue: entry.category) else { continue }
-            let details = entry.details?.mapValues { $0 as Any }
-            rehydrated.append(Event(
+    private func applyRehydrated(_ entries: [LogEntry]) {
+        let available = Self.maxEvents - events.count
+        guard !hasClearedHistory, available > 0, !entries.isEmpty else { return }
+        let history = entries.suffix(available).compactMap { entry -> Event? in
+            guard let category = Category(rawValue: entry.category) else { return nil }
+            return Event(
                 timestamp: entry.timestamp,
                 category: category,
                 message: entry.message,
-                details: details
-            ))
+                details: entry.details
+            )
         }
-        if rehydrated.count > maxEvents {
-            rehydrated.removeFirst(rehydrated.count - maxEvents)
+        events = history + events
+    }
+
+    nonisolated private static func loadEventsFromDisk(at url: URL) -> [LogEntry] {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        guard var offset = try? handle.seekToEnd() else { return [] }
+
+        let cutoff = Date().addingTimeInterval(-retentionInterval)
+        let decoder = JSONDecoder()
+        let blockSize: UInt64 = 64 * 1024
+        var newestFirst: [LogEntry] = []
+        var lineFragments: [Data] = []
+
+        func consumeLine(startingWith prefix: Data) {
+            // Only join fragments once the start of this line is known.
+            var line = prefix
+            for fragment in lineFragments.reversed() {
+                line.append(fragment)
+            }
+            lineFragments.removeAll(keepingCapacity: true)
+            guard !line.isEmpty,
+                  let entry = try? decoder.decode(LogEntry.self, from: line),
+                  entry.timestamp >= cutoff,
+                  Category(rawValue: entry.category) != nil else { return }
+            newestFirst.append(entry)
         }
-        return rehydrated
+
+        // Read from the end so a full recent history can skip the older prefix.
+        while offset > 0 {
+            let count = min(offset, blockSize)
+            offset -= count
+            guard (try? handle.seek(toOffset: offset)) != nil,
+                  let block = try? handle.read(upToCount: Int(count)),
+                  block.count == Int(count) else { break }
+
+            var lineEnd = block.endIndex
+            while let newline = block[..<lineEnd].lastIndex(of: 0x0A) {
+                consumeLine(startingWith: block[(newline + 1)..<lineEnd])
+                if newestFirst.count == maxEvents { return Array(newestFirst.reversed()) }
+                lineEnd = newline
+            }
+
+            if offset == 0 {
+                consumeLine(startingWith: block[..<lineEnd])
+            } else if lineEnd > block.startIndex {
+                lineFragments.append(block[..<lineEnd])
+            }
+        }
+        return Array(newestFirst.reversed())
     }
 
     // MARK: - public API
@@ -205,40 +196,11 @@ final class DiagnosticLogger: ObservableObject {
         // with a recognisable error key in details).
         ErrorSink.maybeReport(category: category, message: message, details: details)
 
-        // All @Published mutations must happen on main.  Many
-        // existing call sites (URLSession callbacks, AVPlayer
-        // notifications) run on background queues, so we
-        // dispatch the array mutation to main rather than
-        // touching the @Published var directly.  The
-        // `objectWillChange` fire is automatic when the
-        // setter runs.
-        //
-        // PR-C Task 3: replace `DispatchQueue.main.async` with
-        // a `Task { @MainActor in … }` hop. The lock is kept
-        // even though every access is now on the main actor —
-        // removing it would touch `generateReport` and
-        // `clearHistory`, which is scope creep. The @MainActor
-        // helper also documents the intent: this method
-        // dispatches the mutation, the helper performs it.
-        Task { @MainActor [weak self] in
-            self?.appendEventOnMain(event)
-        }
-
         appendToDisk(event: event)
-    }
-
-    /// Main-actor helper for `log(_:_:details:)`. Splits the
-    /// append-and-trim mutation out of the Task closure so the
-    /// `Task { @MainActor … }` body stays minimal and the
-    /// mutation has an explicit isolation boundary.
-    @MainActor
-    private func appendEventOnMain(_ event: Event) {
-        lock.lock()
         events.append(event)
-        if events.count > maxEvents {
-            events.removeFirst(events.count - maxEvents)
+        if events.count > Self.maxEvents {
+            events.removeFirst(events.count - Self.maxEvents)
         }
-        lock.unlock()
     }
 
     /// Build the deep diagnostic report.  MUST be called from the
@@ -247,9 +209,7 @@ final class DiagnosticLogger: ObservableObject {
     /// mutated on main without a lock).
     @MainActor
     func generateReport(activeAccount: StoredAccount? = nil) -> String {
-        lock.lock()
         let currentEvents = events
-        lock.unlock()
 
         let info = DeviceInfo.shared.snapshot(activeAccount: activeAccount)
         let df = DateFormatter()
@@ -313,13 +273,12 @@ final class DiagnosticLogger: ObservableObject {
             report += " — \(record.sizeBytes) bytes"
             report += " — downloaded \(record.downloadedAt)\n"
         }
-        let inFlight = Array(DownloadManager.shared.stateByBvid.keys)
+        let downloadStates = DownloadManager.shared.stateByBvid
+        let inFlight = downloadStates.keys.filter { downloadStates[$0]?.isDownloading == true }
         report += "In-flight bvids: \(inFlight)\n"
-        for bvid in inFlight {
-            let state = DownloadManager.shared.stateByBvid[bvid]
-            let progress = DownloadManager.shared.progress[bvid] ?? 0
+        for (bvid, state) in downloadStates {
             switch state {
-            case .downloading:
+            case .downloading(let progress):
                 report += "  • \(bvid) — downloading \(Int(progress * 100))%\n"
             case .failed(let msg):
                 report += "  • \(bvid) — failed: \(msg)\n"
@@ -327,8 +286,6 @@ final class DiagnosticLogger: ObservableObject {
                 report += "  • \(bvid) — downloaded\n"
             case .notDownloaded:
                 report += "  • \(bvid) — notDownloaded\n"
-            case .none:
-                break
             }
         }
         // On-disk layout — the user-visible Downloads list
@@ -413,12 +370,11 @@ final class DiagnosticLogger: ObservableObject {
 
     @MainActor
     func clearHistory() {
-        lock.lock()
-        events.removeAll()
-        lock.unlock()
-        diskQueue.async { [path = Self.logFilePath] in
-            try? FileManager.default.removeItem(atPath: path)
+        hasClearedHistory = true
+        diskQueue.async { [logFileURL] in
+            try? FileManager.default.removeItem(at: logFileURL)
         }
+        events.removeAll()
     }
 
     // MARK: - disk persistence
@@ -430,17 +386,18 @@ final class DiagnosticLogger: ObservableObject {
             message: event.message,
             details: event.details?.mapValues { String(describing: $0) }
         )
-        guard let lineData = try? JSONEncoder().encode(entry) else { return }
-        var line = lineData
-        line.append(0x0A)  // '\n'
-        diskQueue.async { [path = Self.logFilePath] in
-            if let handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: path)) {
+        diskQueue.async { [logFileURL] in
+            guard var line = try? JSONEncoder().encode(entry) else { return }
+            line.append(0x0A)  // '\n'
+            if let handle = try? FileHandle(forWritingTo: logFileURL) {
                 defer { try? handle.close() }
                 _ = try? handle.seekToEnd()
                 try? handle.write(contentsOf: line)
             } else {
-                // File does not exist — create it.
-                try? line.write(to: URL(fileURLWithPath: path))
+                try? FileManager.default.createDirectory(
+                    at: logFileURL.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try? line.write(to: logFileURL)
             }
         }
     }
@@ -451,7 +408,7 @@ final class DiagnosticLogger: ObservableObject {
 /// Codable mirror of `DiagnosticLogger.Event` for JSONL persistence.
 /// `details: [String: String]?` is the [String: Any] cast through
 /// `String(describing:)` so we can round-trip through JSON.
-private struct LogEntry: Codable {
+private struct LogEntry: Codable, Sendable {
     let timestamp: Date
     let category: String
     let message: String

@@ -221,8 +221,11 @@ final class PluginManager: ObservableObject {
 
     private func loadBundled() -> [Plugin] {
         let bundle = Bundle.main
-        guard let urls = bundle.urls(forResourcesWithExtension: "json", subdirectory: "Plugins")
-                ?? Self.scanBundleRecursively(bundle: bundle, subdirectory: "Plugins") else {
+        // A top-level "Plugins" folder collides with the system PlugIns
+        // directory (widgets and XCTest bundles) on case-insensitive volumes.
+        let directory = "Bundled/Plugins"
+        guard let urls = bundle.urls(forResourcesWithExtension: "json", subdirectory: directory)
+                ?? Self.scanBundleRecursively(bundle: bundle, subdirectory: directory) else {
             return []
         }
         var out: [Plugin] = []

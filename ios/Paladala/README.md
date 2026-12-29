@@ -40,6 +40,24 @@ Build unsigned IPA on GitHub Actions:
 3. Download the `Paladala-unsigned-ipa` artifact.
 4. Re-sign and install the Paladala IPA with your sideloading tool.
 
+## BTR playback acceleration
+
+In **我的 → 外掛中心 → BTR 多連線加速**, automatic mode is on by default.
+It starts with direct AVPlayer playback and can switch to parallel downloads
+when playback stalls or the direct route fails. Manual mode starts the next
+video with a limit of 2–8 concurrent HTTP requests per segment. Set the limit
+to 1 or disable BTR to skip parallel fetching. Live streams and offline files
+are unaffected.
+
+The Swift loader splits eligible DASH fragments into byte ranges, distributes
+them among the track’s CDN URLs, checks each response, and delivers the data
+in order. Automatic mode adjusts concurrency to segment size and measured
+delivery time. Actual gains depend on the network and CDN.
+
+Credit goes to [MrTangLuyao and the Bilibili-thread-ripper contributors](https://github.com/MrTangLuyao/Bilibili-thread-ripper)
+for the original multi-CDN download design. Paladala uses its own SwiftUI
+controls. The [original MIT notice](Paladala/BTR-LICENSE) is also available in the settings page.
+
 ## Liquid Glass references
 
 The visual hierarchy follows Apple’s official guidance:

@@ -56,6 +56,9 @@
 		MU00000000000000000000D1 /* BiliLyricParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = MU00000000000000000000C1 /* BiliLyricParser.swift */; };
 		200000000000000000000301 /* AVPlayerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000401 /* AVPlayerController.swift */; };
 		300000000000000000000602 /* LocalHLSProxyServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000502 /* LocalHLSProxyServer.swift */; };
+		B70000000000000000000012 /* BTR-LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000002 /* BTR-LICENSE */; };
+		B70000000000000000000011 /* BTRSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000001 /* BTRSettings.swift */; };
+		B70000000000000000000015 /* BTRSegmentLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000005 /* BTRSegmentLoader.swift */; };
 		300000000000000000000603 /* WatchSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000503 /* WatchSession.swift */; };
 		100000000000000000000468 /* ICloudSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000467 /* ICloudSync.swift */; };
 		10000000000000000000046A /* LiveActivityCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000469 /* LiveActivityCoordinator.swift */; };
@@ -69,6 +72,7 @@
 		500000000000000000000553 /* DownloadStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500000000000000000000552 /* DownloadStore.swift */; };
 		500000000000000000000571 /* PlayProgressStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500000000000000000000570 /* PlayProgressStore.swift */; };
 		500000000000000000000591 /* MP4Fragment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500000000000000000000590 /* MP4Fragment.swift */; };
+		AF139FA61400000000000002 /* DirectHLSAsset.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF139FA61400000000000001 /* DirectHLSAsset.swift */; };
 		5000000000000000000005D1 /* PlaybackPrefetchManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5000000000000000000005D2 /* PlaybackPrefetchManager.swift */; };
 		500000000000000000000555 /* PaladalaAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500000000000000000000554 /* PaladalaAppDelegate.swift */; };
 		500000000000000000000557 /* DownloadedVideosView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500000000000000000000556 /* DownloadedVideosView.swift */; };
@@ -79,7 +83,7 @@
 		50000000000000000000055D /* Analytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50000000000000000000055C /* Analytics.swift */; };
 		600000000000000000000804 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 600000000000000000000901 /* PrivacyInfo.xcprivacy */; };
 		600000000000000000000805 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 600000000000000000000902 /* PrivacyInfo.xcprivacy */; };
-		7000000000000000000000B2 /* Plugins in Resources */ = {isa = PBXBuildFile; fileRef = 7000000000000000000000B1 /* Plugins */; };
+		7000000000000000000000B2 /* Plugins in Copy Plugin Manifests */ = {isa = PBXBuildFile; fileRef = 7000000000000000000000B1 /* Plugins */; };
 		7000000000000000000001A2 /* SleepTimer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7000000000000000000001A1 /* SleepTimer.swift */; };
 		7000000000000000000001B2 /* SleepTimerHUDView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7000000000000000000001B1 /* SleepTimerHUDView.swift */; };
 		7000000000000000000001C2 /* PluginModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7000000000000000000001C1 /* PluginModels.swift */; };
@@ -97,6 +101,12 @@
 		600000000000000000000624 /* SponsorBlockSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 600000000000000000000614 /* SponsorBlockSettingsView.swift */; };
 		7E5C0A000000000000000001 /* PaladalaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000002 /* PaladalaTests.swift */; };
 		7E5C0A00000000000000000E /* LocalHLSProxyServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A00000000000000000D /* LocalHLSProxyServerTests.swift */; };
+		AF139FA61400000000000042 /* DASHRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF139FA61400000000000041 /* DASHRoutingTests.swift */; };
+		AF139FA61400000000000032 /* DASHPlaybackBenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF139FA61400000000000031 /* DASHPlaybackBenchmarkTests.swift */; };
+		AF139FA61400000000000022 /* DASHPreparationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF139FA61400000000000021 /* DASHPreparationTests.swift */; };
+		AF139FA61400000000000012 /* DirectHLSAssetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF139FA61400000000000011 /* DirectHLSAssetTests.swift */; };
+		B70000000000000000000014 /* BTRSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000004 /* BTRSettingsTests.swift */; };
+		B70000000000000000000013 /* BTRPlaybackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B70000000000000000000003 /* BTRPlaybackTests.swift */; };
 		7E5C0A00000000000000000F /* FeedCacheWarmer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000010 /* FeedCacheWarmer.swift */; };
 		7E5C0A000000000000000011 /* FeedCacheWarmerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000012 /* FeedCacheWarmerTests.swift */; };
 		7E5C0A000000000000000013 /* LazyTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000014 /* LazyTab.swift */; };
@@ -175,6 +185,9 @@
 		MU00000000000000000000C1 /* BiliLyricParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BiliLyricParser.swift; sourceTree = "<group>"; };
 		200000000000000000000401 /* AVPlayerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AVPlayerController.swift; sourceTree = "<group>"; };
 		300000000000000000000502 /* LocalHLSProxyServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHLSProxyServer.swift; sourceTree = "<group>"; };
+		B70000000000000000000002 /* BTR-LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = BTR-LICENSE; sourceTree = "<group>"; };
+		B70000000000000000000001 /* BTRSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BTRSettings.swift; sourceTree = "<group>"; };
+		B70000000000000000000005 /* BTRSegmentLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BTRSegmentLoader.swift; sourceTree = "<group>"; };
 		300000000000000000000503 /* WatchSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSession.swift; sourceTree = "<group>"; };
 		100000000000000000000464 /* LiveRoomActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRoomActivityAttributes.swift; sourceTree = "<group>"; };
 		100000000000000000000467 /* ICloudSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ICloudSync.swift; sourceTree = "<group>"; };
@@ -190,6 +203,7 @@
 		500000000000000000000552 /* DownloadStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadStore.swift; sourceTree = "<group>"; };
 		500000000000000000000570 /* PlayProgressStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayProgressStore.swift; sourceTree = "<group>"; };
 		500000000000000000000590 /* MP4Fragment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MP4Fragment.swift; sourceTree = "<group>"; };
+		AF139FA61400000000000001 /* DirectHLSAsset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectHLSAsset.swift; sourceTree = "<group>"; };
 		5000000000000000000005D2 /* PlaybackPrefetchManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackPrefetchManager.swift; sourceTree = "<group>"; };
 		500000000000000000000554 /* PaladalaAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaladalaAppDelegate.swift; sourceTree = "<group>"; };
 		500000000000000000000556 /* DownloadedVideosView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadedVideosView.swift; sourceTree = "<group>"; };
@@ -219,6 +233,12 @@
 		7E5C0A000000000000000002 /* PaladalaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaladalaTests.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000003 /* PaladalaTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PaladalaTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7E5C0A00000000000000000D /* LocalHLSProxyServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHLSProxyServerTests.swift; sourceTree = "<group>"; };
+		AF139FA61400000000000041 /* DASHRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DASHRoutingTests.swift; sourceTree = "<group>"; };
+		AF139FA61400000000000031 /* DASHPlaybackBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DASHPlaybackBenchmarkTests.swift; sourceTree = "<group>"; };
+		AF139FA61400000000000021 /* DASHPreparationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DASHPreparationTests.swift; sourceTree = "<group>"; };
+		AF139FA61400000000000011 /* DirectHLSAssetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectHLSAssetTests.swift; sourceTree = "<group>"; };
+		B70000000000000000000004 /* BTRSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BTRSettingsTests.swift; sourceTree = "<group>"; };
+		B70000000000000000000003 /* BTRPlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BTRPlaybackTests.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000010 /* FeedCacheWarmer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedCacheWarmer.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000012 /* FeedCacheWarmerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedCacheWarmerTests.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000014 /* LazyTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LazyTab.swift; sourceTree = "<group>"; };
@@ -328,6 +348,9 @@
 				MU00000000000000000000A0 /* Music */,
 				200000000000000000000401 /* AVPlayerController.swift */,
 				300000000000000000000502 /* LocalHLSProxyServer.swift */,
+				B70000000000000000000002 /* BTR-LICENSE */,
+				B70000000000000000000001 /* BTRSettings.swift */,
+				B70000000000000000000005 /* BTRSegmentLoader.swift */,
 				300000000000000000000503 /* WatchSession.swift */,
 				100000000000000000000212 /* Assets.xcassets */,
 				100000000000000000000213 /* DesignModifier.swift */,
@@ -345,6 +368,7 @@
 				500000000000000000000552 /* DownloadStore.swift */,
 				500000000000000000000570 /* PlayProgressStore.swift */,
 				500000000000000000000590 /* MP4Fragment.swift */,
+				AF139FA61400000000000001 /* DirectHLSAsset.swift */,
 				5000000000000000000005D2 /* PlaybackPrefetchManager.swift */,
 				500000000000000000000554 /* PaladalaAppDelegate.swift */,
 				500000000000000000000556 /* DownloadedVideosView.swift */,
@@ -479,6 +503,12 @@
                 DA0000000000000000000003 /* playback-video.m4s */,
                 DA0000000000000000000006 /* playback-audio.m4s */,
 				7E5C0A00000000000000000D /* LocalHLSProxyServerTests.swift */,
+				AF139FA61400000000000041 /* DASHRoutingTests.swift */,
+				AF139FA61400000000000031 /* DASHPlaybackBenchmarkTests.swift */,
+				AF139FA61400000000000021 /* DASHPreparationTests.swift */,
+				AF139FA61400000000000011 /* DirectHLSAssetTests.swift */,
+				B70000000000000000000004 /* BTRSettingsTests.swift */,
+				B70000000000000000000003 /* BTRPlaybackTests.swift */,
 				7E5C0A000000000000000012 /* FeedCacheWarmerTests.swift */,
 				7E5C0A000000000000000016 /* LazyTabTests.swift */,
 				7E5C0A000000000000000018 /* PaladalaBackdropTests.swift */,
@@ -528,6 +558,7 @@
 				100000000000000000000701 /* Sources */,
 				100000000000000000000301 /* Frameworks */,
 				100000000000000000000801 /* Resources */,
+				AF139FA61400000000000099 /* Copy Plugin Manifests */,
 				10000000000000000000047F /* Embed PlugIns */,
 			);
 			buildRules = (
@@ -566,6 +597,17 @@
 /* End PBXNativeTarget section */
 
 /* Begin PBXCopyFilesBuildPhase section */
+		AF139FA61400000000000099 /* Copy Plugin Manifests */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "Bundled";
+			dstSubfolderSpec = 7;
+			files = (
+				7000000000000000000000B2 /* Plugins in Copy Plugin Manifests */,
+			);
+			name = "Copy Plugin Manifests";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		10000000000000000000047F /* Embed PlugIns */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
@@ -664,7 +706,7 @@
 			files = (
 				100000000000000000000111 /* Assets.xcassets in Resources */,
 				600000000000000000000804 /* PrivacyInfo.xcprivacy in Resources */,
-				7000000000000000000000B2 /* Plugins in Resources */,
+				B70000000000000000000012 /* BTR-LICENSE in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -740,6 +782,8 @@
 				MU00000000000000000000D1 /* BiliLyricParser.swift in Sources */,
 				200000000000000000000301 /* AVPlayerController.swift in Sources */,
 				300000000000000000000602 /* LocalHLSProxyServer.swift in Sources */,
+				B70000000000000000000011 /* BTRSettings.swift in Sources */,
+				B70000000000000000000015 /* BTRSegmentLoader.swift in Sources */,
 				300000000000000000000603 /* WatchSession.swift in Sources */,
 				100000000000000000000468 /* ICloudSync.swift in Sources */,
 				10000000000000000000046A /* LiveActivityCoordinator.swift in Sources */,
@@ -749,6 +793,7 @@
 				500000000000000000000553 /* DownloadStore.swift in Sources */,
 				500000000000000000000571 /* PlayProgressStore.swift in Sources */,
 				500000000000000000000591 /* MP4Fragment.swift in Sources */,
+				AF139FA61400000000000002 /* DirectHLSAsset.swift in Sources */,
 				5000000000000000000005D1 /* PlaybackPrefetchManager.swift in Sources */,
 				500000000000000000000555 /* PaladalaAppDelegate.swift in Sources */,
 				500000000000000000000557 /* DownloadedVideosView.swift in Sources */,
@@ -806,6 +851,12 @@
 				7E5C0A000000000000000001 /* PaladalaTests.swift in Sources */,
                 DA0000000000000000000002 /* PlaybackAndDesignTests.swift in Sources */,
 				7E5C0A00000000000000000E /* LocalHLSProxyServerTests.swift in Sources */,
+				AF139FA61400000000000042 /* DASHRoutingTests.swift in Sources */,
+				AF139FA61400000000000032 /* DASHPlaybackBenchmarkTests.swift in Sources */,
+				AF139FA61400000000000022 /* DASHPreparationTests.swift in Sources */,
+				AF139FA61400000000000012 /* DirectHLSAssetTests.swift in Sources */,
+				B70000000000000000000014 /* BTRSettingsTests.swift in Sources */,
+				B70000000000000000000013 /* BTRPlaybackTests.swift in Sources */,
 				7E5C0A000000000000000011 /* FeedCacheWarmerTests.swift in Sources */,
 				7E5C0A000000000000000015 /* LazyTabTests.swift in Sources */,
 				7E5C0A000000000000000017 /* PaladalaBackdropTests.swift in Sources */,

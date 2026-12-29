@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import Synchronization
@@ -306,22 +307,35 @@ final class BilibiliAPIClient: @unchecked Sendable {
         try payload.requireOK()
     }
 
-    /// Like (or unlike) a video. The Bilibili "thumbs up" endpoint is
-    /// `/x/v2/view/like`; `action=1` likes, `action=2` clears the
-    /// like. CSRF required (auto-extracted by `post`). The call
-    /// returns the current like count via `data.like` on the
-    /// response, but we don't surface that here — the UI just
-    /// shows the heart animation and refreshes the stat on the
-    /// next detail load.
+    /// The active account's like state for a video.
+    func isVideoLiked(bvid: String, aid: Int) async throws -> Bool {
+        let identity: URLQueryItem
+        if !bvid.isEmpty {
+            identity = URLQueryItem(name: "bvid", value: bvid)
+        } else if aid > 0 {
+            identity = URLQueryItem(name: "aid", value: "\(aid)")
+        } else {
+            throw BilibiliAPIError.missingIdentity
+        }
+        let payload: APIResponse<VideoRelationPayload> = try await get(
+            baseURL: baseURL,
+            path: "/x/web-interface/archive/relation",
+            queryItems: [identity]
+        )
+        try payload.requireOK()
+        guard let like = payload.value?.like else { throw BilibiliAPIError.missingData }
+        return like
+    }
+
+    /// The cookie-authenticated web endpoint uses action 1 to like
+    /// and action 2 to unlike. `post` supplies the matching CSRF token.
     func likeVideo(aid: Int, action: Int) async throws {
         let payload: APIResponse<EmptyPayload> = try await post(
             baseURL: baseURL,
-            path: "/x/v2/view/like",
+            path: "/x/web-interface/archive/like",
             parameters: [
                 "aid": "\(aid)",
-                "like": "\(action)",
-                "platform": "ios",
-                "mobi_app": "iphone"
+                "like": "\(action)"
             ]
         )
         try payload.requireOK()
@@ -1472,6 +1486,7 @@ final class BilibiliAPIClient: @unchecked Sendable {
         }
         var lastError: Error = BilibiliAPIError.missingData
         for qn in qnChain {
+            try Task.checkCancellation()
             let queryItems: [URLQueryItem] = identity + [
                 URLQueryItem(name: "cid", value: "\(cid)"),
                 URLQueryItem(name: "qn", value: "\(qn)"),
@@ -1485,39 +1500,33 @@ final class BilibiliAPIClient: @unchecked Sendable {
                 URLQueryItem(name: "fourk", value: "1"),
                 URLQueryItem(name: "gaia_source", value: "view-card")
             ]
-            do {
-                let payload: APIResponse<PlayURLPayload> = try await get(
-                    baseURL: baseURL,
-                    path: "/x/player/wbi/playurl",
-                    queryItems: queryItems,
-                    signWithWBI: true,
-                    dumpRawBody: dumpPlayURL && !alreadyDumped,
-                    dumpTag: "playurl qn=\(qn) bvid=\(finalBvid)"
-                )
-                // Persist the "dumped" marker so the next
-                // session (or a retry within this session
-                // after a transient failure) does not dump
-                // again.  Reset by toggling the user-facing
-                // flag in Settings.
-                if dumpPlayURL && !alreadyDumped {
-                    defaults.set(true, forKey: dumpPlayURLDoneKey)
-                }
-                try payload.requireOK()
-                if let playback = payload.value?.bestPlayback(
-                    referer: "https://www.bilibili.com/video/\(finalBvid)",
-                    preferredAudioQuality: preferredAudioQuality
-                ) {
-                    return playback
-                }
-                lastError = BilibiliAPIError.noPlayableFormat
-            } catch {
-                // Bubble up immediately on identity / network errors so
-                // the UI can surface them; only fall through on
-                // quality-gated responses.
-                if case BilibiliAPIError.missingIdentity = error { throw error }
-                if case BilibiliAPIError.http = error { throw error }
-                lastError = error
+            let payload: APIResponse<PlayURLPayload> = try await get(
+                baseURL: baseURL,
+                path: "/x/player/wbi/playurl",
+                queryItems: queryItems,
+                signWithWBI: true,
+                dumpRawBody: dumpPlayURL && !alreadyDumped,
+                dumpTag: "playurl qn=\(qn) bvid=\(finalBvid)"
+            )
+            try Task.checkCancellation()
+            if dumpPlayURL && !alreadyDumped {
+                defaults.set(true, forKey: dumpPlayURLDoneKey)
             }
+            do {
+                // An API envelope can reject the selected quality. Transport,
+                // HTTP, and decode errors leave the ladder through `get`.
+                try payload.requireOK()
+            } catch {
+                lastError = error
+                continue
+            }
+            if let playback = payload.value?.bestPlayback(
+                referer: "https://www.bilibili.com/video/\(finalBvid)",
+                preferredAudioQuality: preferredAudioQuality
+            ) {
+                return playback
+            }
+            lastError = BilibiliAPIError.noPlayableFormat
         }
         throw lastError
     }
@@ -1847,6 +1856,21 @@ final class BilibiliAPIClient: @unchecked Sendable {
         )
         try payload.requireOK()
         return payload.value?.list.map { $0.folder } ?? []
+    }
+
+    /// Add one video to the selected folder using its media ID.
+    func addToFavorites(aid: Int, folderID: Int64) async throws {
+        guard aid > 0 else { throw BilibiliAPIError.missingIdentity }
+        let payload: APIResponse<EmptyPayload> = try await post(
+            baseURL: baseURL,
+            path: "/x/v3/fav/resource/deal",
+            parameters: [
+                "rid": "\(aid)",
+                "type": "2",
+                "add_media_ids": "\(folderID)"
+            ]
+        )
+        try payload.requireOK()
     }
 
     /// Page through the user's followings list and return the full set
@@ -2996,6 +3020,10 @@ extension BilibiliAPIError: LocalizedError {
 }
 
 struct EmptyPayload: Codable, Sendable {}
+
+private struct VideoRelationPayload: Decodable, Sendable {
+    let like: Bool
+}
 
 /// `data.money` from `/site/getCoin` — the signed-in user's coin balance.
 private struct CoinWalletPayload: Decodable, Sendable {
@@ -4191,7 +4219,9 @@ private struct PlayURLPayload: Decodable, Sendable {
         //    init sections and byte-range shifted media
         //    requests, which is the AVPlayer-compatible path
         //    when no upstream HLS master is present.
-        if let dashSource = dash?.biliDashSource(duration: duration) {
+        if let dashSource = dash?.biliDashSource(
+            duration: duration, preferredAudioQuality: preferredAudioQuality
+        ) {
             diagLog(.playback,
                     "Selected DASH playback",
                     details: [
@@ -4226,7 +4256,7 @@ private struct PlayURLPayload: Decodable, Sendable {
         // even when the proxy is going to be the path —
         // useful when comparing qn=80 vs qn=64 across
         // different videos.
-        if let dash, dash.biliDashSource(duration: duration) == nil {
+        if let dash {
             diagLog(.playback,
                     "DASH rejected by AVPlayer-compat filter",
                     details: [
@@ -4336,42 +4366,36 @@ private struct PlayURLPayload: Decodable, Sendable {
             case minBufferTime = "minBufferTime"
         }
 
-        /// Translate the parsed MPD-shaped DTO into the flat
-        /// `BiliDashSource` the local HLS proxy wants.  Picking
-        /// the "preferred" video is the same rule the previous
-        /// `bestPlayback` used: prefer `avc1` (H.264) so the
-        /// synthesised HLS master does not have to carry H.265
-        /// in the CODECS attribute (AVPlayer does support `hvc1`
-        /// in fMP4 segments, but AVC keeps the battery cooler).
-        ///
-        /// AVPlayer compatibility filter (2026-06):
-        ///   * Video: only accept `avc1` (H.264) tracks.  HEVC
-        ///     (`hev1` / `hvc1`) is rejected by AVPlayer on A9
-        ///     and older chips, and even on newer devices its
-        ///     software fallback for fMP4 HLS is unreliable.  If
-        ///     the upstream only ships HEVC for the requested
-        ///     quality, we return `nil` so `bestPlayback` can
-        ///     try the `durl` MP4 fallback (which is AVC
-        ///     muxed).
-        ///   * Audio: only accept AAC (`mp4a.*`).  B站's
-        ///     premium tracks ship EAC3 (`ec-3`) or Hi-Res
-        ///     FLAC; AVPlayer will decode EAC3 from a
-        ///     standalone `.m4a` but not from a fragmented
-        ///     MP4 in an HLS segment, and refuses FLAC
-        ///     outright.  Within the AAC pool we honour the
-        ///     user's preferred audio quality id (30216/30232/
-        ///     30250/30280) when present, then fall back to the
-        ///     highest-bandwidth AAC track.  EAC3/FLAC/Opus
-        ///     tracks are still dropped.
+        /// Some SD streams tagged AVC High Level 5.1 produce a valid first
+        /// frame followed by frames with zero chroma on Apple's decoder.
+        /// AVPlayer stays ready, so a transport retry will play the same
+        /// bad frames. Prefer a playable Main HEVC rendition of that exact
+        /// quality and size. Never substitute an unrelated tier or HDR track.
+        private var compatibleVideo: DashVideo? {
+            guard let avc = video.first(where: {
+                ($0.codecs.localizedCaseInsensitiveContains("avc") ||
+                 $0.codecs.localizedCaseInsensitiveContains("h264")) &&
+                    $0.segmentBase?.effectiveInitializationByteRange != nil
+            }) else { return nil }
+            guard avc.codecs.lowercased() == "avc1.640033",
+                  let qn = avc.id, let width = avc.width, let height = avc.height,
+                  width > 0, height > 0, min(width, height) <= 480 else { return avc }
+
+            return video.first { candidate in
+                guard candidate.id == qn, candidate.width == width, candidate.height == height,
+                      candidate.codecs.lowercased().hasPrefix("hvc1.1."),
+                      let initialization = candidate.segmentBase?.initializationByteRange,
+                      let index = candidate.segmentBase?.indexByteRange,
+                      initialization.offset == 0, index.offset == initialization.length else { return false }
+                return AVURLAsset.isPlayableExtendedMIMEType("video/mp4; codecs=\"\(candidate.codecs)\"")
+            } ?? avc
+        }
+
         func biliDashSource(
             duration: Double?,
             preferredAudioQuality: Int = BiliAudioQuality.defaultID
         ) -> BiliDashSource? {
-            let avcVideo = video.first { v in
-                v.codecs.localizedCaseInsensitiveContains("avc")
-                    || v.codecs.localizedCaseInsensitiveContains("h264")
-            }
-            guard let v = avcVideo,
+            guard let v = compatibleVideo,
                   let videoInit = v.segmentBase?.effectiveInitializationByteRange else {
                 return nil
             }

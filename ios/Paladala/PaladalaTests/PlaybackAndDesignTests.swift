@@ -1,6 +1,8 @@
 import AVFoundation
 import AVKit
+import Combine
 import UIKit
+import SwiftUI
 import Foundation
 import Network
 import XCTest
@@ -18,6 +20,55 @@ final class PlaybackAndDesignTests: XCTestCase {
         XCTAssertEqual(DesignVariant.userFacingCases, [.iosNative])
     }
 
+    func testGlassPreferenceLevelsAndDefault() {
+        XCTAssertEqual(EnvironmentValues().paladalaGlassStyle, .liquid)
+        XCTAssertEqual(GlassStyle.allCases.map(\.level), Array(0...4))
+        for style in GlassStyle.allCases {
+            XCTAssertEqual(GlassStyle(level: style.level), style)
+            XCTAssertEqual(GlassStyle(rawValue: style.rawValue), style)
+        }
+    }
+
+    func testInlinePlayerFollowsMediaAndReservesReadingSpace() {
+        let phone = CGSize(width: 390, height: 660)
+        func layout(_ aspect: CGFloat) -> VideoDetailLayout {
+            VideoDetailLayout(viewport: phone, aspectRatio: aspect, regularWidth: false)
+        }
+        XCTAssertEqual(layout(16.0 / 9).playerHeight, 219.375, accuracy: 0.5)
+        XCTAssertEqual(layout(4.0 / 3).playerHeight, 292.5, accuracy: 0.5)
+        XCTAssertEqual(layout(.nan).playerHeight, layout(16.0 / 9).playerHeight)
+        let portrait = layout(9.0 / 16)
+        XCTAssertGreaterThan(portrait.playerHeight, layout(4.0 / 3).playerHeight)
+        XCTAssertGreaterThanOrEqual(phone.height - portrait.playerHeight, 212)
+        XCTAssertEqual(portrait.panelWidth, 0)
+        XCTAssertEqual(portrait.columnWidth, phone.width)
+        let keyboard = VideoDetailLayout(viewport: CGSize(width: 320, height: 310),
+                                         aspectRatio: 9.0 / 16, regularWidth: false)
+        XCTAssertLessThanOrEqual(keyboard.playerHeight, 98)
+    }
+
+    func testInlinePlayerFitsLandscapeAndResizableTabletWindows() {
+        let landscape = VideoDetailLayout(viewport: CGSize(width: 750, height: 265),
+                                          aspectRatio: 16.0 / 9, regularWidth: false)
+        XCTAssertEqual(landscape.playerHeight, 265)
+        XCTAssertEqual(landscape.columnWidth + landscape.panelWidth, 750)
+        XCTAssertGreaterThanOrEqual(landscape.panelWidth, 300)
+        XCTAssertFalse(landscape.showsInfoBelowPlayer)
+        let portraitClip = VideoDetailLayout(viewport: CGSize(width: 750, height: 265),
+                                             aspectRatio: 9.0 / 16, regularWidth: false)
+        XCTAssertGreaterThan(portraitClip.panelWidth, landscape.panelWidth)
+        XCTAssertGreaterThan(portraitClip.columnWidth, portraitClip.panelWidth)
+        let tablet = VideoDetailLayout(viewport: CGSize(width: 1194, height: 740),
+                                       aspectRatio: 9.0 / 16, regularWidth: true)
+        XCTAssertTrue(tablet.showsInfoBelowPlayer)
+        XCTAssertEqual(tablet.columnWidth + tablet.panelWidth, 1194)
+        XCTAssertGreaterThan(tablet.columnWidth, tablet.panelWidth)
+        XCTAssertLessThan(tablet.playerHeight, 740)
+        let narrow = VideoDetailLayout(viewport: CGSize(width: 600, height: 780),
+                                       aspectRatio: 16.0 / 9, regularWidth: true)
+        XCTAssertEqual(narrow.panelWidth, 0)
+    }
+
     func testAnUnknownTimelineCannotReportVideoCompletion() {
         XCTAssertFalse(PlayerController.hasReachedEnd(currentTime: 0, duration: 0))
         XCTAssertFalse(PlayerController.hasReachedEnd(currentTime: 0, duration: .nan))
@@ -25,9 +76,21 @@ final class PlaybackAndDesignTests: XCTestCase {
         XCTAssertTrue(PlayerController.hasReachedEnd(currentTime: 60, duration: 60))
     }
 
-    func testVideoOnlyPlaybackDoesNotProbeAMissingAudioPlaylist() {
-        XCTAssertEqual(PlayerController.proxyEndpointPaths(hasAudio: false), ["/playlist.m3u8", "/video.m3u8"])
-        XCTAssertEqual(PlayerController.proxyEndpointPaths(hasAudio: true), ["/playlist.m3u8", "/video.m3u8", "/audio.m3u8"])
+    func testVideoOnlyPlaybackDoesNotAdvertiseAMissingAudioPlaylist() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "playback-video", withExtension: "m4s"))
+        let upstream = try RangeFixtureServer(data: Data(contentsOf: fixture))
+        defer { upstream.stop() }
+        try await waitUntil { upstream.port != nil }
+        let port = try XCTUnwrap(upstream.port)
+        let proxy = LocalHLSProxyServer(port: 0)
+        defer { proxy.stop() }
+        let source = playback(url: URL(string: "http://127.0.0.1:\(port)/video.m4s")!)
+        let master = try await proxy.serve(playback: source)
+        let (body, response) = try await URLSession.shared.data(from: master)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let playlist = String(decoding: body, as: UTF8.self)
+        XCTAssertTrue(playlist.contains("/video.m3u8"))
+        XCTAssertFalse(playlist.contains("/audio.m3u8"))
     }
 
     func testDASHDoesNotBindAnEmptyPlayerItemDuringPreparation() throws {
@@ -38,6 +101,285 @@ final class PlaybackAndDesignTests: XCTestCase {
         XCTAssertNil(controller.player.currentItem)
         controller.play()
         XCTAssertNil(controller.player.currentItem)
+    }
+
+    func testPositionPublishesOncePerSecondAndNeverRefreshesAppCommands() {
+        let proxy = LocalHLSProxyServer(port: 0)
+        let controller = PlayerController(
+            playback: playback(url: URL(string: "http://127.0.0.1:9/video.m4s")!), proxyServer: proxy
+        )
+        let store = MiniPlayerStore()
+        store.registerExternalController(controller)
+        defer {
+            store.unregisterExternalController(controller)
+            controller.tearDown()
+            proxy.stop()
+        }
+
+        var positions: [Double] = []
+        var commandChanges = 0
+        let positionObserver = controller.$currentTime.dropFirst().sink { positions.append($0) }
+        let commandObserver = store.objectWillChange.sink { commandChanges += 1 }
+        defer {
+            positionObserver.cancel()
+            commandObserver.cancel()
+        }
+
+        for tick in 1...20 { controller.publishPosition(Double(tick) / 2) }
+        XCTAssertEqual(positions, (1...10).map(Double.init))
+        XCTAssertFalse(controller.publishPosition(.nan, exact: true))
+        XCTAssertFalse(controller.publishPosition(-1, exact: true))
+        XCTAssertTrue(controller.publishPosition(10.25, exact: true))
+        XCTAssertFalse(controller.publishPosition(10.25, exact: true))
+        XCTAssertTrue(controller.publishPosition(2.5))
+        XCTAssertEqual(positions.suffix(2), [10.25, 2.5])
+        XCTAssertEqual(commandChanges, 0)
+
+        controller.setPiPActive(true)
+        store.detachInline()
+        XCTAssertTrue(store.hasVisiblePlayerSurface)
+        controller.setPiPActive(false)
+        XCTAssertFalse(store.hasVisiblePlayerSurface)
+        XCTAssertEqual(commandChanges, 3)
+    }
+
+    private func fixtureVideo(cid: Int) -> BiliVideo {
+        BiliVideo(bvid: "BVPlaybackFixture", aid: 0, cid: cid, title: "Playback fixture",
+                  ownerName: "Test", coverURL: nil, duration: 4, viewCount: 0,
+                  danmakuCount: 0, likeCount: 0, description: "", ownerMid: 0)
+    }
+
+    func testRebindingRetainsTheSamePartAndNeverRestoresAcrossParts() throws {
+        let source = playback(url: URL(string: "http://127.0.0.1:9/first.m4s")!)
+        let changed = playback(url: URL(string: "http://127.0.0.1:9/second.m4s")!)
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient())
+        let store = MiniPlayerStore()
+        defer { store.controller?.tearDown() }
+        let initialOwner = UUID(), newOwner = UUID()
+        let video = fixtureVideo(cid: 101)
+        store.bind(video: video, playback: source, repository: repository, owner: initialOwner, preferredRate: 1)
+        let original = try XCTUnwrap(store.controller)
+        original.seek(to: 1.75)
+        original.pause()
+        XCTAssertEqual(store.continuingPlayback(for: video), source)
+        store.bind(video: video, playback: source, repository: repository, owner: newOwner, preferredRate: 1)
+        store.detachInline(owner: initialOwner)
+        XCTAssertTrue(store.hasVisiblePlayerSurface)
+        XCTAssertTrue(store.controller === original)
+        XCTAssertFalse(original.transportIsActive)
+        XCTAssertEqual(original.pendingUserSeek, 1.75)
+
+        store.bind(video: video, playback: changed, repository: repository, owner: newOwner, preferredRate: 1)
+        XCTAssertFalse(store.controller === original)
+        XCTAssertEqual(store.controller?.pendingUserSeek, 1.75)
+        XCTAssertEqual(store.controller?.transportIsActive, false)
+        let otherPart = fixtureVideo(cid: 102)
+        XCTAssertNil(store.continuingPlayback(for: otherPart))
+        store.bind(video: otherPart, playback: changed, repository: repository, owner: newOwner, preferredRate: 1)
+        XCTAssertNil(store.controller?.pendingUserSeek)
+        XCTAssertEqual(store.controller?.transportIsActive, true)
+    }
+
+    func testFailedPreparationRetriesOnceAndManualRetryRestartsPreparation() async throws {
+        let corrupt = try RangeFixtureServer(data: Data(repeating: 0, count: 2_048))
+        defer { corrupt.stop() }
+        try await waitUntil { corrupt.port != nil }
+        let port = try XCTUnwrap(corrupt.port)
+        let proxy = LocalHLSProxyServer(port: 0)
+        let controller = PlayerController(playback: playback(url: URL(string: "http://127.0.0.1:\(port)/bad.m4s")!), proxyServer: proxy)
+        defer { controller.tearDown(); proxy.stop() }
+        var attempts = 0
+        let observer = controller.$playbackState.sink { if $0 == .preparing { attempts += 1 } }
+        defer { observer.cancel() }
+        try await waitUntil { controller.playerError != nil && !controller.isRecovering }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(controller.playerError?.recoveryAction, .retryPlayback)
+        controller.retryPlayback()
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(controller.playbackState, .preparing)
+        XCTAssertNil(controller.playerError)
+    }
+
+    func testNonzeroDASHFragmentIsAnIndependentResource() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "playback-video", withExtension: "m4s"))
+        let bytes = try Data(contentsOf: fixture)
+        let upstream = try RangeFixtureServer(data: bytes)
+        defer { upstream.stop() }
+        try await waitUntil { upstream.port != nil }
+        let port = try XCTUnwrap(upstream.port)
+        let proxy = LocalHLSProxyServer(port: 0)
+        defer { proxy.stop() }
+        let source = playback(url: URL(string: "http://127.0.0.1:\(port)/video.m4s")!)
+        let master = try await proxy.serve(playback: source)
+        let playlist = master.deletingLastPathComponent().appendingPathComponent("video.m3u8")
+        let (data, _) = try await URLSession.shared.data(from: playlist)
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        let path = try XCTUnwrap(lines.first { $0.contains("/segment?") && $0.contains("n=2") })
+        let segment = try XCTUnwrap(URL(string: String(path), relativeTo: playlist))
+        let (body, response) = try await URLSession.shared.data(from: segment)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 200)
+        XCTAssertNil(http.value(forHTTPHeaderField: "Content-Range"))
+        XCTAssertEqual(body, bytes.subdata(in: 34_364..<52_974))
+    }
+
+    func testColdVideoDetailPushAtIPadPortraitWidth() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineDetailProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        let router = AppRouter()
+        let store = MiniPlayerStore()
+        // The offline metadata request halts loading before AVPlayer starts.
+        let video = fixtureVideo(cid: 0)
+        let viewport = CGSize(width: 810, height: 1080)
+        var feedAppeared = false
+        var detailSize: CGSize?
+        let content = ColdVideoDetailNavigation(
+            router: router, repository: repository, video: video, viewport: viewport,
+            onFeedAppear: { feedAppeared = true }, onDetailLayout: { detailSize = $0 }
+        )
+        .environmentObject(router)
+        .environmentObject(AuthStore())
+        .environmentObject(store)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: content)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        try await waitUntil { feedAppeared }
+        XCTAssertNil(detailSize)
+        router.homePath.append(video)
+        try await waitUntil { detailSize == viewport }
+        XCTAssertNil(store.controller)
+    }
+
+    func testDetailRotationAndNativeFullscreenKeepPlayingTheSameItem() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "playback-video", withExtension: "m4s"))
+        let upstream = try RangeFixtureServer(data: Data(contentsOf: fixture))
+        defer { upstream.stop() }
+        try await waitUntil { upstream.port != nil }
+        let port = try XCTUnwrap(upstream.port)
+        let source = playback(url: URL(string: "http://127.0.0.1:\(port)/video.m4s")!)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [OfflineDetailProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        let store = MiniPlayerStore()
+        let video = fixtureVideo(cid: 103)
+        store.bind(video: video, playback: source, repository: repository, owner: UUID(), preferredRate: 1)
+        let controller = try XCTUnwrap(store.controller)
+        controller.pause()
+        defer {
+            controller.tearDown()
+            LocalHLSProxyServer.shared.stop()
+            PlayProgressStore.shared.clear(bvid: video.bvid)
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        let router = AppRouter()
+        let auth = AuthStore()
+        func content(width: CGFloat? = nil) -> some View {
+            VideoDetailView(video: video, repository: repository)
+                .environmentObject(router).environmentObject(auth).environmentObject(store)
+                .frame(width: width)
+        }
+        let host = UIHostingController(rootView: content())
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            previous?.makeKey()
+        }
+        func surface(_ parent: UIViewController) -> AVPlayerViewController? {
+            if let native = parent as? AVPlayerViewController { return native }
+            for child in parent.children {
+                if let native = surface(child) { return native }
+            }
+            return nil
+        }
+        try await waitUntil(seconds: 12) {
+            surface(host) != nil && controller.player.currentItem?.status == .readyToPlay
+        }
+        let native = try XCTUnwrap(surface(host))
+        let item = try XCTUnwrap(controller.player.currentItem)
+        controller.seek(to: 1.5)
+        try await waitUntil { !controller.isSeeking && controller.player.currentTime().seconds >= 1 }
+        let position = controller.player.currentTime().seconds
+        XCTAssertEqual(controller.player.rate, 0)
+
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            // Windowed iPad scenes need not accept an orientation request.
+            // Resize the hosted detail across the real split threshold.
+            host.rootView = content(width: 820)
+            try await waitUntil { abs(native.view.bounds.width - 820) < 2 }
+            host.rootView = content(width: 1024)
+            let split = VideoDetailLayout(viewport: CGSize(width: 1024, height: window.bounds.height),
+                                          aspectRatio: 16.0 / 9, regularWidth: true)
+            XCTAssertGreaterThan(split.panelWidth, 0)
+            try await waitUntil { abs(native.view.bounds.width - split.columnWidth) < 2 }
+            host.rootView = content()
+        } else {
+            let wasPortrait = window.bounds.height > window.bounds.width
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: wasPortrait ? .landscapeRight : .portrait))
+            try await waitUntil { (window.bounds.height > window.bounds.width) != wasPortrait }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: wasPortrait ? .portrait : .landscapeRight))
+            try await waitUntil { (window.bounds.height > window.bounds.width) == wasPortrait }
+        }
+        XCTAssertTrue(surface(host) === native)
+        XCTAssertTrue(store.controller === controller)
+        XCTAssertTrue(controller.player.currentItem === item)
+        XCTAssertEqual(controller.player.rate, 0)
+        XCTAssertEqual(controller.player.currentTime().seconds, position, accuracy: 0.1)
+
+        func button(_ id: String, in view: UIView) -> UIControl? {
+            if let control = view as? UIControl, control.accessibilityIdentifier == id { return control }
+            for child in view.subviews {
+                if let match = button(id, in: child) { return match }
+            }
+            return nil
+        }
+        // Use the actual AVKit controls so both transition delegates
+        // and the SwiftUI disappearance callbacks run in system order.
+        for playing in [false, true] {
+            try await waitUntil { host.transitionCoordinator == nil }
+            let expand = try XCTUnwrap(button("Fullscreen Button", in: native.view))
+            if playing {
+                controller.play()
+                controller.setRate(0.5)
+            }
+            expand.sendActions(for: .touchUpInside)
+            try await waitUntil {
+                controller.isNativeFullscreenActive && host.presentedViewController != nil &&
+                    host.presentedViewController?.transitionCoordinator == nil
+            }
+            let presented = try XCTUnwrap(host.presentedViewController)
+            let close = try XCTUnwrap(button("Close Button", in: presented.view))
+            let beforeExit = controller.player.currentTime().seconds
+            close.sendActions(for: .touchUpInside)
+            try await waitUntil { !controller.isNativeFullscreenActive && host.presentedViewController == nil }
+            XCTAssertTrue(surface(host) === native)
+            XCTAssertTrue(store.controller === controller)
+            XCTAssertTrue(controller.player.currentItem === item)
+            XCTAssertGreaterThanOrEqual(controller.player.currentTime().seconds, beforeExit - 0.1)
+            if playing {
+                let afterExit = controller.player.currentTime().seconds
+                try await waitUntil { controller.player.currentTime().seconds > afterExit + 0.05 }
+                XCTAssertEqual(controller.player.rate, 0.5)
+            } else {
+                XCTAssertEqual(controller.player.rate, 0)
+                XCTAssertEqual(controller.player.currentTime().seconds, position, accuracy: 0.1)
+            }
+        }
     }
 
     func testVideoOnlyDASHAdvancesToTheEndAndReplays() async throws {
@@ -112,8 +454,75 @@ final class PlaybackAndDesignTests: XCTestCase {
     }
 
     private func playback(url: URL, audioURL: URL? = nil) -> BiliPlayback {
+        RangeFixtureServer.playback(url: url, audioURL: audioURL)
+    }
+
+    private func waitUntil(
+        seconds: Double = 5, file: StaticString = #filePath, line: UInt = #line,
+        _ condition: () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail("Playback condition timed out", file: file, line: line)
+                throw NSError(domain: "PlaybackFixture", code: 1)
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+}
+
+private struct ColdVideoDetailNavigation: View {
+    @ObservedObject var router: AppRouter
+    let repository: PaladalaRepository
+    let video: BiliVideo
+    let viewport: CGSize
+    let onFeedAppear: () -> Void
+    let onDetailLayout: (CGSize) -> Void
+    @Namespace private var heroNamespace
+
+    var body: some View {
+        NavigationStack(path: $router.homePath) {
+            VideoCard(video: video, repository: repository, heroNamespace: heroNamespace) {
+                router.homePath.append(video)
+            }
+            .onAppear(perform: onFeedAppear)
+            .navigationDestination(for: BiliVideo.self) { video in
+                VideoDetailView(video: video, repository: repository, heroNamespace: heroNamespace)
+                    .onGeometryChange(for: CGSize.self, of: \.size, action: onDetailLayout)
+                    .frame(width: viewport.width, height: viewport.height)
+                    .environment(\.horizontalSizeClass, .regular)
+                    .environment(\.verticalSizeClass, .regular)
+            }
+        }
+    }
+}
+
+/// All optional detail requests fail offline. The active video must be
+/// recoverable without another playurl request or live account access.
+private final class OfflineDetailProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        XCTAssertFalse(request.url?.path.contains("playurl") == true)
+        client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+    }
+    override func stopLoading() {}
+}
+
+/// A local byte-range upstream. Exercises real HTTP, SIDX preparation,
+/// manifest generation and AVPlayer without depending on Bilibili's CDN.
+final class RangeFixtureServer: @unchecked Sendable {
+    // Use the default routing policy even if the simulator's app has been
+    // set to a manual multi-connection limit. Never modify the user's settings.
+    static func automaticProxy() throws -> LocalHLSProxyServer {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "DASHFixture.\(UUID())"))
+        return LocalHLSProxyServer(port: 0, btrDefaults: defaults)
+    }
+
+    static func playback(url: URL, audioURL: URL? = nil, backups: [URL] = []) -> BiliPlayback {
         let video = BiliDashSource.Track(
-            baseURL: url, backupURLs: [], codecs: "avc1.4D400A", bandwidth: 500_000,
+            baseURL: url, backupURLs: backups, codecs: "avc1.4D400A", bandwidth: 500_000,
             mimeType: "video/mp4", initializationRange: .init(offset: 0, length: 777),
             indexRange: .init(offset: 777, length: 88), mediaStartOffset: 865,
             totalDuration: 4, width: 160, height: 90, qualityId: nil
@@ -128,31 +537,25 @@ final class PlaybackAndDesignTests: XCTestCase {
                             referer: URL(string: "https://www.bilibili.com/")!)
     }
 
-    private func waitUntil(seconds: Double = 5, _ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(seconds)
-        while !condition() {
-            guard Date() < deadline else {
-                XCTFail("Playback condition timed out")
-                throw NSError(domain: "PlaybackFixture", code: 1)
-            }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-    }
-}
-
-/// A local byte-range upstream. Exercises real HTTP, SIDX preparation,
-/// manifest generation and AVPlayer without depending on Bilibili's CDN.
-private final class RangeFixtureServer: @unchecked Sendable {
     private let listener: NWListener
     private let data: Data
+    private let responseDelay: @Sendable (Range<Int>) -> TimeInterval
+    private let shouldReject: @Sendable (Range<Int>, String) -> Bool
     private let queue = DispatchQueue(label: "PlaybackFixtureUpstream")
     var port: UInt16? {
         guard listener.state == .ready, let port = listener.port?.rawValue, port > 0 else { return nil }
         return port
     }
 
-    init(data: Data) throws {
+    convenience init(data: Data, responseDelay: @escaping @Sendable (Range<Int>) -> TimeInterval = { _ in 0 }) throws {
+        try self.init(data: data, responseDelay: responseDelay, shouldReject: { _, _ in false })
+    }
+
+    init(data: Data, responseDelay: @escaping @Sendable (Range<Int>) -> TimeInterval,
+         shouldReject: @escaping @Sendable (Range<Int>, String) -> Bool) throws {
+        self.shouldReject = shouldReject
         self.data = data
+        self.responseDelay = responseDelay
         self.listener = try NWListener(using: .tcp, on: .any)
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { return }
@@ -178,13 +581,102 @@ private final class RangeFixtureServer: @unchecked Sendable {
             let start = values?.first.flatMap { Int($0) } ?? 0
             let end = min(values?.last.flatMap { Int($0) } ?? (self.data.count - 1), self.data.count - 1)
             guard start >= 0, start <= end else { connection.cancel(); return }
+            if self.shouldReject(start..<(end + 1), text) {
+                let denied = Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                connection.send(content: denied, completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
             let body = self.data.subdata(in: start..<(end + 1))
             let status = range == nil ? "200 OK" : "206 Partial Content"
             var headers = "HTTP/1.1 \(status)\r\nContent-Type: video/mp4\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n"
             if range != nil { headers += "Content-Range: bytes \(start)-\(end)/\(self.data.count)\r\n" }
             var response = Data((headers + "\r\n").utf8)
             response.append(body)
-            connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+            let payload = response
+            self.queue.asyncAfter(deadline: .now() + self.responseDelay(start..<(end + 1))) {
+                connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
+            }
         }
+    }
+}
+
+@MainActor
+final class CoverImagePipelineTests: XCTestCase {
+    func testCoverCacheUsesURLAndNormalizedPixelSize() async throws {
+        let log = CoverFetchLog()
+        let pipeline = CoverImagePipeline { request in
+            _ = await log.record(request)
+            return UIImage()
+        }
+        let url = URL(string: "https://example.invalid/cover")!
+        let small = CoverImagePipeline.Request(url: url, maximumPixelSize: 96)
+        let clamped = CoverImagePipeline.Request(url: url, maximumPixelSize: 48)
+        let large = CoverImagePipeline.Request(url: url, maximumPixelSize: 720)
+        let other = CoverImagePipeline.Request(url: url.appendingPathComponent("other"), maximumPixelSize: 96)
+
+        let smallImage = try await pipeline.image(for: small)
+        let cached = try await pipeline.image(for: clamped)
+        let largeImage = try await pipeline.image(for: large)
+        let otherImage = try await pipeline.image(for: other)
+        let requests = await log.requests
+
+        XCTAssertTrue(smallImage === cached)
+        XCTAssertFalse(smallImage === largeImage)
+        XCTAssertFalse(smallImage === otherImage)
+        XCTAssertEqual(requests, [small, large, other])
+    }
+
+    func testLastWaiterCancellationStopsTheFetchAndAllowsARetry() async throws {
+        let log = CoverFetchLog()
+        let fetchStarted = XCTestExpectation(description: "First cover fetch started")
+        let fetchCancelled = XCTestExpectation(description: "First cover fetch cancelled")
+        let pipeline = CoverImagePipeline { request in
+            if await log.record(request) == 1 {
+                fetchStarted.fulfill()
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    fetchCancelled.fulfill()
+                    throw error
+                }
+            }
+            return UIImage()
+        }
+        let request = CoverImagePipeline.Request(
+            url: URL(string: "https://example.invalid/cover")!,
+            maximumPixelSize: 720
+        )
+
+        let first = Task { try await pipeline.image(for: request) }
+        defer { first.cancel() }
+        let started = await XCTWaiter.fulfillment(of: [fetchStarted], timeout: 5)
+        XCTAssertEqual(started, .completed)
+        guard started == .completed else { return }
+
+        first.cancel()
+        let stopped = await XCTWaiter.fulfillment(of: [fetchCancelled], timeout: 5)
+        XCTAssertEqual(stopped, .completed)
+        guard stopped == .completed else { return }
+        do {
+            _ = try await first.value
+            XCTFail("The original waiter received an image after cancellation")
+        } catch is CancellationError {
+            // The replacement request should start a new fetch.
+        }
+
+        let replacement = try await pipeline.image(for: request)
+        let cached = try await pipeline.image(for: request)
+        let requests = await log.requests
+        XCTAssertTrue(replacement === cached)
+        XCTAssertEqual(requests, [request, request])
+    }
+}
+
+private actor CoverFetchLog {
+    private(set) var requests: [CoverImagePipeline.Request] = []
+
+    func record(_ request: CoverImagePipeline.Request) -> Int {
+        requests.append(request)
+        return requests.count
     }
 }

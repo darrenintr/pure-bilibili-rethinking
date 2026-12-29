@@ -2,8 +2,8 @@
 //  PlaybackPrefetchManager.swift
 //  Paladala
 //
-//  Auto-prefetch-to-disk for the HLS proxy.  On a video
-//  start, the manager downloads the whole video (and audio)
+//  Auto-prefetch-to-disk for the HLS proxy. When requested,
+//  the manager downloads the whole video (and audio)
 //  m4s files in the background and serves subsequent
 //  `/segment` requests from the on-disk copy.
 //
@@ -43,7 +43,7 @@
 //
 //  Cache directory
 //  ---------------
-//  `<Caches>/Paladala/Prefetch/<bvid>_<qn>_<cid>/` with
+//  `<Caches>/Paladala/Prefetch/<bvid>_<qn>_<cid>_<codecs>/` with
 //  three files: `meta.json`, `video.m4s`, `audio.m4s`
 //  (audio optional).  `Caches/` because under storage
 //  pressure iOS may purge the cache, which is fine —
@@ -91,16 +91,16 @@ struct PrefetchEntry: Codable, Equatable, Sendable {
     /// Most recent read-segment timestamp.  Updated on
     /// every `entryAndTouch` / `readSegment` call.
     var lastAccessedAt: Date
+    // Only legacy metadata lacks this field. Keep those entries in the LRU
+    // for eviction, but never guess which codec their bytes belong to.
+    var codecs: String? = nil
 
     var totalBytes: Int64 {
         videoSize + (audioSize ?? 0)
     }
 
-    /// Directory name in the cache.  Raw form (no hash)
-    /// so a quick `ls <Caches>/Paladala/Prefetch/` is
-    /// debuggable on the iPad.
     var cacheKey: String {
-        "\(bvid)_\(qn)_\(cid)"
+        PlaybackPrefetchManager.cacheKey(bvid: bvid, qn: qn, cid: cid, codecs: codecs)
     }
 }
 
@@ -243,6 +243,7 @@ actor PlaybackPrefetchManager {
                 try? fm.removeItem(at: dir)
                 continue
             }
+            guard dir.lastPathComponent == entry.cacheKey else { continue }
             entries[entry.cacheKey] = entry
             totalBytes += entry.totalBytes
         }
@@ -257,18 +258,15 @@ actor PlaybackPrefetchManager {
     /// `lastAccessedAt` — callers that serve from the
     /// cache should use `entryAndTouch(...)` instead so
     /// the LRU sees fresh state.
-    func entry(bvid: String, qn: Int, cid: Int64) -> PrefetchEntry? {
-        entries[Self.cacheKey(bvid: bvid, qn: qn, cid: cid)]
+    func entry(bvid: String, qn: Int, cid: Int64, codecs: String) -> PrefetchEntry? {
+        entries[Self.cacheKey(bvid: bvid, qn: qn, cid: cid, codecs: codecs)]
     }
 
     /// Like `entry(...)` but bumps `lastAccessedAt` and
     /// rewrites `meta.json` so the LRU eviction sees the
     /// new timestamp after a process restart.  Used by
     /// the proxy on every cache-hit segment read.
-    func entryAndTouch(
-        bvid: String, qn: Int, cid: Int64
-    ) -> PrefetchEntry? {
-        let key = Self.cacheKey(bvid: bvid, qn: qn, cid: cid)
+    func entryAndTouch(key: String) -> PrefetchEntry? {
         guard var e = entries[key] else { return nil }
         e.lastAccessedAt = Date()
         entries[key] = e
@@ -284,12 +282,12 @@ actor PlaybackPrefetchManager {
         bvid: String,
         qn: Int,
         cid: Int64,
+        codecs: String,
         kind: PrefetchKind,
         byteRange: Range<Int64>
     ) -> Data? {
-        guard let entry = entryAndTouch(
-            bvid: bvid, qn: qn, cid: cid
-        ) else { return nil }
+        let key = Self.cacheKey(bvid: bvid, qn: qn, cid: cid, codecs: codecs)
+        guard let entry = entryAndTouch(key: key) else { return nil }
         let fileURL = Self.fileURL(
             in: cacheDirectory, entry: entry, kind: kind
         )
@@ -318,7 +316,8 @@ actor PlaybackPrefetchManager {
         cid: Int64,
         playback: BiliPlayback
     ) {
-        let key = Self.cacheKey(bvid: bvid, qn: qn, cid: cid)
+        guard let dash = playback.dash, let codecs = Self.codecKey(for: dash) else { return }
+        let key = Self.cacheKey(bvid: bvid, qn: qn, cid: cid, codecs: codecs)
         // **PR-C (Phase 2 — fix, take 2)**: route through
         // `diagLog(.playback, ...)` so this evidence lands
         // in the persistent `Diagnostic events` stream
@@ -339,7 +338,7 @@ actor PlaybackPrefetchManager {
         if entries[key] != nil {
             // Already on disk — just touch the entry so
             // the LRU treats this as a fresh use.
-            _ = entryAndTouch(bvid: bvid, qn: qn, cid: cid)
+            _ = entryAndTouch(key: key)
             return
         }
         if inFlight[key] != nil {
@@ -347,7 +346,7 @@ actor PlaybackPrefetchManager {
         }
         let task: Task<Void, Never> = Task { [weak self] in
             await self?.runPrefetch(
-                bvid: bvid, qn: qn, cid: cid, playback: playback
+                bvid: bvid, qn: qn, cid: cid, codecs: codecs, playback: playback
             )
         }
         inFlight[key] = task
@@ -395,9 +394,10 @@ actor PlaybackPrefetchManager {
         bvid: String,
         qn: Int,
         cid: Int64,
+        codecs: String,
         playback: BiliPlayback
     ) async {
-        let key = Self.cacheKey(bvid: bvid, qn: qn, cid: cid)
+        let key = Self.cacheKey(bvid: bvid, qn: qn, cid: cid, codecs: codecs)
         defer { inFlight.removeValue(forKey: key) }
 
         // `BiliDashSource.Track` does not carry an absolute
@@ -571,7 +571,8 @@ actor PlaybackPrefetchManager {
             videoSize: videoSize,
             audioSize: audioSize,
             createdAt: now,
-            lastAccessedAt: now
+            lastAccessedAt: now,
+            codecs: codecs
         )
         entries[entry.cacheKey] = entry
         totalBytes += entry.totalBytes
@@ -715,10 +716,11 @@ actor PlaybackPrefetchManager {
                     // offset would corrupt the cache file beyond
                     // repair, and playback reads cache bytes without
                     // revalidating. Exact-length or nothing.
-                    guard data.count == range.count else {
-                        throw PrefetchError.ioFailure(
-                            "part length mismatch: got \(data.count), want \(range.count)"
-                        )
+                    let header = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range")
+                    let actual = LocalHLSProxyServer.parseContentRangeHeader(header ?? "")
+                    guard status == 206, actual.start == range.lowerBound, actual.end == range.upperBound - 1,
+                          actual.total == total, data.count == range.count else {
+                        throw PrefetchError.ioFailure("invalid prefetch byte range")
                     }
                     try writer.write(data, at: UInt64(range.lowerBound), handle: writeHandle)
                 }
@@ -759,10 +761,24 @@ actor PlaybackPrefetchManager {
         }
         return size
     }
+
+    /// A quality number can describe both AVC and HEVC. Use both tracks'
+    /// codec strings, never a signed CDN URL. Skip unrecognized path syntax.
+    static func codecKey(for source: BiliDashSource) -> String? {
+        let codecs = [source.video.codecs] + (source.audio.map { [$0.codecs] } ?? [])
+        guard codecs.allSatisfy({ codec in
+            !codec.isEmpty && codec.utf8.count <= 80 && codec.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 46
+            }
+        }) else { return nil }
+        return codecs.joined(separator: "_").lowercased()
+    }
+
     static func cacheKey(
-        bvid: String, qn: Int, cid: Int64
+        bvid: String, qn: Int, cid: Int64, codecs: String? = nil
     ) -> String {
-        "\(bvid)_\(qn)_\(cid)"
+        let base = "\(bvid)_\(qn)_\(cid)"
+        return codecs.map { base + "_" + $0 } ?? base
     }
 
     /// First upstream URL for a track.  The base URL is the

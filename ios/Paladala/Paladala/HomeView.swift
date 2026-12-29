@@ -9,18 +9,13 @@ struct HomeView: View {
     /// the navigation just falls back to the system
     /// cross-fade).
     let heroNamespace: Namespace.ID?
-    /// Number of grid columns on iPad regular-width layouts.
-    /// `PadRootView` picks 2 (sidebar visible) or 3 (sidebar
-    /// collapsed) based on `columnVisibility` so the video grid
-    /// re-flows when the user pulls the sidebar away.  Phone
-    /// layouts always use 1 column regardless of this value.
+    /// Regular-width layouts use a grid. Compact layouts use one column.
     let iPadColumns: Int
 
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var authStore: AuthStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @StateObject private var model = HomeViewModel()
-    @State private var feedRevealed = false
+    @ObservedObject var model: HomeViewModel
     @State private var isShortVideoFeedPresented = false
     @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
     /// Observed so SwiftUI re-evaluates the toolbar's
@@ -32,10 +27,12 @@ struct HomeView: View {
 
     init(
         repository: PaladalaRepository,
+        model: HomeViewModel,
         heroNamespace: Namespace.ID? = nil,
         iPadColumns: Int = 2
     ) {
         self.repository = repository
+        self.model = model
         self.heroNamespace = heroNamespace
         self.iPadColumns = iPadColumns
     }
@@ -46,156 +43,45 @@ struct HomeView: View {
     private var accountMid: Int64 { authStore.activeAccount?.mid ?? 0 }
 
     private var columns: [GridItem] {
-        // Street Minimal keeps the phone feed editorial and linear:
-        // one full-width card at a time. Regular-width layouts
-        // use `iPadColumns` (set by `PadRootView` to 2 with the
-        // sidebar visible or 3 when the user collapses it for
-        // more screen real estate).
         if horizontalSizeClass == .regular {
             return Array(
-                repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
+                repeating: GridItem(.flexible(), spacing: PaladalaTheme.Spacing.section, alignment: .top),
                 count: max(2, iPadColumns)
             )
         }
-        return Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
-                     count: PaladalaTheme.activeVariant == .expressive ? 2 : 1)
+        return [GridItem(.flexible(), spacing: PaladalaTheme.Spacing.section, alignment: .top)]
     }
 
     var body: some View {
         ScrollViewReader { proxy in
             feedContent(scrollProxy: proxy)
-                .background(Color.clear)
-                .navigationTitle("首頁")
-                // Apple large-title guidance for top-level
-                // navigation: the title collapses into the
-                // chrome on scroll and re-expands when the
-                // scroll returns to top. The system handles
-                // the animation; we just enable the mode.
-                //
-                // iOS Native variant gets `.large` so the user
-                // sees the full 28pt title at the top of the
-                // feed (Apple's recommended top-level nav look);
-                // Street stays on `.inline` because the hard-edged
-                // style works better with a permanently compact
-                // title.
-                .navigationBarTitleDisplayMode(.large)
-                // PR-fix-2026-07-10: replace `.searchable` with
-                // a hand-rolled `UISearchFieldBridge` so the
-                // search bar carries Street Minimal chrome
-                // (paper background, 1.5pt ink border, no
-                // rounding, SF-Symbol magnifier).  The system
-                // `.searchable` rendered a glass capsule that
-                // didn't fit the rest of the chrome.  The
-                // trade-off is that `.searchSuggestions` no
-                // longer wires up automatically — see the
-                // bridge's doc-comment for follow-up.
-                //
-                // Native system search — the search field lives
-                // inside the navigation bar itself (Apple Music /
-                // Podcasts pattern), so there is no custom inset
-                // bar and no dead space under the large title.
-                .onChange(of: model.searchQuery) { _, query in
-                    model.searchQueryChanged(query, repository: repository)
-                }
-                .onSubmit(of: .search) {
-                    model.clearSuggestions()
-                    model.category = .search
-                    Task {
-                        await model.load(repository: repository, accountMid: accountMid)
-                        await model.runAllSearch(repository: repository)
-                    }
-                }
-                .searchSuggestions {
-                    ForEach(model.searchSuggestions, id: \.displayName) { suggestion in
-                        Text(suggestion.displayName)
-                            .searchCompletion(suggestion.displayName)
-                    }
-                }
-                // PR-fix-2026-07-10: the trailing toolbar
-                // column (5 icons on the right of the nav
-                // bar) was rendering with the iOS 26 Liquid
-                // Glass material on top of the paper nav bar,
-                // making the icons look like they were
-                // floating on a separate tinted surface.  The
-                // right SwiftUI hook for this is
-                // `.toolbarBackground(_:for: .navigationBar)`
-                // — earlier I tried a UIKit
-                // `UIBarButtonItemAppearance` route that
-                // doesn't exist on iOS 26, but the SwiftUI
-                // modifier does.  Pair with
-                // `.toolbarBackground(.visible, ...)` so the
-                // paper background stays visible during
-                // scroll, otherwise the system re-introduces
-                // the glass material when the user scrolls
-                // the feed.
-                // Nav bar stays on the system material so the
-                // iOS 26 Liquid Glass chrome shows through.
-                .toolbarBackground(.visible, for: .navigationBar)
+                .paladalaBackdrop()
+                .paladalaTabTitle(.home)
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        if PaladalaTheme.usesNativeLayout {
-                            // iOS Native: 2 icons (refresh + profile).
-                            // Downloads / short-video / notifications
-                            // live in a "..." Menu (or in the iOS Native
-                            // search suggestions).  Apple's recommended
-                            // top-level nav pattern is 1-2 toolbar icons
-                            // so the system Liquid Glass surface stays
-                            // uncluttered.
-                            Button {
-                                Haptics.tap()
-                                Task { await model.load(repository: repository, accountMid: accountMid) }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .accessibilityLabel(L10n.home.refresh)
-                            Menu {
-                                Section("分類") {
-                                    ForEach(HomeCategory.androidTabs) { category in
-                                        Button {
-                                            Haptics.selection()
-                                            model.category = category
-                                        } label: {
-                                            if model.category == category {
-                                                Label(category.title, systemImage: "checkmark")
-                                            } else {
-                                                Text(category.title)
-                                            }
+                        Button {
+                            Haptics.tap()
+                            Task { await model.load(repository: repository, accountMid: accountMid) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .accessibilityLabel(L10n.home.refresh)
+                        Menu {
+                            Section("分類") {
+                                ForEach(HomeCategory.androidTabs) { category in
+                                    Button {
+                                        Haptics.selection()
+                                        model.category = category
+                                    } label: {
+                                        if model.category == category {
+                                            Label(category.title, systemImage: "checkmark")
+                                        } else {
+                                            Text(category.title)
                                         }
                                     }
                                 }
-                                Divider()
-                                Button {
-                                    Haptics.tap()
-                                    router.open(.downloads)
-                                } label: {
-                                    Label("離線快取", systemImage: "arrow.down.circle")
-                                }
-                                .badge(downloadStore.records.count)
-                                Button {
-                                    Haptics.tap()
-                                    isShortVideoFeedPresented = true
-                                } label: {
-                                    Label("短影片", systemImage: "rectangle.portrait.on.rectangle.portrait")
-                                }
-                                Button {
-                                    Haptics.tap()
-                                    router.open(.dynamic)
-                                } label: {
-                                    Label("動態", systemImage: "bell")
-                                }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Text(model.category.title)
-                                    Image(systemName: "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                }
                             }
-                            .accessibilityLabel("分類同更多")
-                        } else {
-                            // Street Minimal: 5 icons on the right of
-                            // the nav bar.  The hard-edged toolbar chrome
-                            // is part of the brand and works well with
-                            // the rest of the Street components.
+                            Divider()
                             Button {
                                 Haptics.tap()
                                 router.open(.downloads)
@@ -211,53 +97,21 @@ struct HomeView: View {
                             }
                             Button {
                                 Haptics.tap()
-                                Task { await model.load(repository: repository, accountMid: accountMid) }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .accessibilityLabel(L10n.home.refresh)
-                            Button {
-                                Haptics.tap()
                                 router.open(.dynamic)
                             } label: {
-                                Image(systemName: "bell")
+                                Label("動態", systemImage: "bell")
                             }
-                            .accessibilityLabel("動態")
-                            Button {
-                                Haptics.tap()
-                                router.open(.profile)
-                            } label: {
-                                Image(systemName: "person.crop.circle")
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(model.category.title)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.semibold))
                             }
-                            .accessibilityLabel("我的")
                         }
+                        .accessibilityLabel("分類同更多")
                     }
                 }
                 .modifier(HomeToolbarGlassModifier(materialDesign: materialDesign))
-                .task {
-                    // PR-A Task 9: bootstrap once per view-model
-                    // lifetime. Try the on-disk cache first so the
-                    // first frame paints from the snapshot while the
-                    // network request is still in flight; fall back
-                    // to network on a miss. Pull-to-refresh is the
-                    // manual re-bootstrap path.
-                    if !model.didBootstrap {
-                        let cached = await FeedCacheWarmer.shared.seedFromCache(key: "home")
-                        if let cached {
-                            model.seedFromCache(cached)
-                        }
-                        model.markBootstrapped()
-                        LaunchMetrics.shared.mark(.firstFeedCached)
-                        await Task.yield()
-                        LaunchMetrics.shared.mark(.firstFeedNetworkStart)
-                        await model.load(
-                            repository: repository,
-                            accountMid: accountMid,
-                            preservingExistingContent: cached != nil
-                        )
-                        LaunchMetrics.shared.mark(.firstFeedNetworkComplete)
-                    }
-                }
                 .onChange(of: model.category) { _, _ in
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("feedTop", anchor: .top)
@@ -270,9 +124,6 @@ struct HomeView: View {
                         proxy.scrollTo("feedTop", anchor: .top)
                     }
                     Task { await model.load(repository: repository, accountMid: accountMid) }
-                }
-                .onChange(of: router.pendingSearchQuery) { _, query in
-                    Task { await model.applyIntentSearch(query, repository: repository, accountMid: accountMid) }
                 }
                 .onChange(of: accountMid) { _, _ in
                     guard model.category == .follow else { return }
@@ -293,11 +144,7 @@ struct HomeView: View {
     @ViewBuilder
     private func feedContent(scrollProxy proxy: ScrollViewProxy) -> some View {
         ScrollView {
-            LazyVStack(spacing: 14) {
-                Color.clear
-                    .frame(height: 0)
-                    .id("feedTop")
-
+            LazyVStack(spacing: PaladalaTheme.Spacing.section) {
                 if let error = model.errorMessage {
                     VStack(spacing: 10) {
                         ErrorBanner(message: error)
@@ -321,24 +168,25 @@ struct HomeView: View {
                         }
                     }
                 }
-                if model.isLoading && model.videos.isEmpty && model.liveRooms.isEmpty && model.dynamicItems.isEmpty {
+                if (model.isLoading || !model.didBootstrap) && model.videos.isEmpty && model.liveRooms.isEmpty && model.dynamicItems.isEmpty {
                     // Skeleton grid only on the *first* load — once
                     // any data is in `videos` / `liveRooms` /
                     // `dynamicItems` we let the user see what we have
                     // and use the inline "加载更多" spinner at the
                     // bottom for paginated loads.
                     SkeletonGrid(
-                        columns: horizontalSizeClass == .regular || PaladalaTheme.activeVariant == .expressive ? 2 : 1,
-                        columnSpacing: 32,
-                        rowSpacing: 32
+                        columns: columns.count,
+                        columnSpacing: PaladalaTheme.Spacing.section,
+                        rowSpacing: PaladalaTheme.Spacing.section
                     )
                         .padding(.top, 4)
                 } else if model.category == .live && !model.liveRooms.isEmpty {
-                    LazyVGrid(columns: columns, spacing: 24) {
+                    LazyVGrid(columns: columns, spacing: PaladalaTheme.Spacing.section) {
                         ForEach(model.liveRooms) { room in
                             LiveRoomCard(room: room)
                         }
                     }
+                    .paladalaGlassGroup()
                 } else if model.category == .follow {
                     DynamicFeedList(model: model, repository: repository)
                 } else if model.videos.isEmpty && !(model.category == .search && !model.searchUsers.isEmpty) {
@@ -355,8 +203,8 @@ struct HomeView: View {
                         SearchUserResultsStrip(users: model.searchUsers)
                             .padding(.bottom, 2)
                     }
-                    LazyVGrid(columns: columns, spacing: 24) {
-                        ForEach(Array(model.videos.enumerated()), id: \.element.id) { index, video in
+                    LazyVGrid(columns: columns, spacing: PaladalaTheme.Spacing.section) {
+                        ForEach(model.videos) { video in
                             VideoCard(
                                 video: video,
                                 repository: repository,
@@ -365,54 +213,21 @@ struct HomeView: View {
                             )
                             .frame(maxWidth: .infinity)
                             .id(video.id)
-                            // PR-5 (M5): dropped the per-card
-                            // `model.firstPageAnimated` animation.
-                            // 20 simultaneously-animating layers
-                            // (each with its own `delay(Double * 0.035)`
-                            // modifier) cost ~12 transition closures
-                            // per grid and re-evaluated every body
-                            // pass — for the same visible effect.
-                            // The root-level `.animation(...)` on
-                            // `LazyVGrid` (set inside `feedContent`)
-                            // carries the same fan-in.
                             .onAppear {
-                                triggerLoadMoreIfNeeded(currentIndex: index)
+                                if model.videos.isNearEnd(video, within: 4) {
+                                    Task { await model.loadMore(repository: repository, accountMid: accountMid) }
+                                }
                             }
                         }
                     }
-                    .opacity(feedRevealed ? 1 : 0)
-                    .offset(y: feedRevealed ? 0 : 14)
-                    .onChange(of: model.videos.isEmpty) { _, isEmpty in
-                        // Entrance: the first time content lands the
-                        // grid fades in and rises slightly — the same
-                        // content-first reveal Apple Music uses when a
-                        // page populates. One-shot per feed load;
-                        // subsequent pagination appends render
-                        // immediately (opacity already 1).
-                        if !isEmpty && !feedRevealed {
-                            withAnimation(.easeOut(duration: 0.35)) {
-                                feedRevealed = true
-                            }
-                        }
-                    }
-                    .onChange(of: model.category) { _, _ in
-                        // Re-arm the reveal for category switches so
-                        // the new feed doesn't pop in abruptly.
-                        feedRevealed = model.videos.isEmpty == false
-                    }
-                    .onAppear {
-                        // `onChange` only fires on transitions — if
-                        // the feed was already populated when this
-                        // view first renders (fast cache hit), the
-                        // grid would stay invisible forever.
-                        if !model.videos.isEmpty {
-                            feedRevealed = true
-                        }
-                    }
+                    .paladalaGlassGroup()
                     paginationFooter
                 }
             }
-            .padding(PaladalaTheme.contentPadding)
+            .padding(.horizontal, PaladalaTheme.Spacing.content)
+            .padding(.top, PaladalaTheme.Spacing.s)
+            .padding(.bottom, PaladalaTheme.Spacing.content)
+            .id("feedTop")
         }
         .scrollIndicators(.hidden)
         .refreshable {
@@ -506,14 +321,6 @@ struct HomeView: View {
         }
     }
 
-    private func triggerLoadMoreIfNeeded(currentIndex: Int) {
-        // Pre-fetch when the user gets within the last four visible cells of
-        // the loaded page. Anything tighter makes the bottom of the grid feel
-        // empty for a moment; anything looser wastes requests.
-        let threshold = max(0, model.videos.count - 4)
-        guard currentIndex >= threshold else { return }
-        Task { await model.loadMore(repository: repository, accountMid: accountMid) }
-    }
 }
 
 private struct HomeOfflineBanner: View {
@@ -565,14 +372,7 @@ struct SearchUserResultsStrip: View {
                                         maximumPixelSize: 160
                                     )
                                         .frame(width: 42, height: 42)
-                                        .clipShape(Rectangle())
-                                        .overlay {
-                                            Rectangle()
-                                                .strokeBorder(
-                                                    PaladalaTheme.ink,
-                                                    lineWidth: PaladalaTheme.borderWidth
-                                                )
-                                        }
+                                        .clipShape(Circle())
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(user.name)
                                             .font(.subheadline.weight(.semibold))
@@ -646,13 +446,13 @@ private struct ShortVideoFeedView: View {
             GeometryReader { geo in
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(model.videos.enumerated()), id: \.element.id) { index, video in
+                        ForEach(model.videos) { video in
                             ShortVideoPage(video: video, size: geo.size) {
                                 dismiss()
                                 router.openVideo(video)
                             }
                             .onAppear {
-                                if index >= max(0, model.videos.count - 3) {
+                                if model.videos.isNearEnd(video, within: 3) {
                                     Task { await model.load(repository: repository, replacing: false) }
                                 }
                             }
@@ -682,12 +482,11 @@ private struct ShortVideoFeedView: View {
                 Image(systemName: "xmark")
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(.white)
-                    .padding(12)
-                    .background(.black.opacity(0.72))
-                    .overlay {
-                        Rectangle().strokeBorder(.white, lineWidth: 1)
-                    }
+                    .frame(width: 44, height: 44)
+                    .paladalaGlassSurface(in: Circle(), tint: .black.opacity(0.65), interactive: true)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("關閉")
             .padding(.top, 18)
             .padding(.trailing, 16)
         }
@@ -731,10 +530,8 @@ private struct ShortVideoPage: View {
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .background(PaladalaTheme.biliPink)
-                        .overlay {
-                            Rectangle().strokeBorder(.black, lineWidth: 1)
-                        }
+                        .foregroundStyle(.white)
+                        .background(Color.accentColor, in: Capsule())
                     Text(video.duration.mmss)
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white.opacity(0.82))
@@ -876,10 +673,10 @@ private struct DynamicFeedList: View {
             )
         } else {
             LazyVStack(spacing: 14) {
-                ForEach(Array(model.dynamicItems.enumerated()), id: \.element.id) { index, post in
+                ForEach(model.dynamicItems) { post in
                     DynamicPostCard(post: post)
                         .onAppear {
-                            if index >= max(0, model.dynamicItems.count - 5) {
+                            if model.dynamicItems.isNearEnd(post, within: 5) {
                                 Task { await model.loadMore(repository: repository, accountMid: authStore.activeAccount?.mid ?? 0) }
                             }
                         }
@@ -955,29 +752,15 @@ private struct DynamicPostCard: View {
         if let url = post.authorAvatarURL {
             ResilientImage(url: url, maximumPixelSize: 160)
                 .frame(width: 42, height: 42)
-                .clipShape(Rectangle())
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .clipShape(Circle())
         } else {
-            Rectangle()
-                .fill(PaladalaTheme.biliPink)
+            Circle()
+                .fill(Color.accentColor.opacity(0.12))
                 .frame(width: 42, height: 42)
-                .overlay(
+                .overlay {
                     Text(String(post.author.prefix(1)))
                         .font(PaladalaTheme.FontRole.cardTitle)
-                        .foregroundStyle(PaladalaTheme.ink)
-                )
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
+                        .foregroundStyle(.tint)
                 }
         }
     }

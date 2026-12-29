@@ -53,6 +53,7 @@ final class PaladalaRepository: ObservableObject, @unchecked Sendable {
     ) async throws -> [BiliVideo] {
         switch category {
         case .recommend:
+            try Task.checkCancellation()
             // Keep the 推荐 tab on the personalised recommendation surface
             // for every batch. Falling back to `popularVideos(page: 2)` after
             // the first 20 items makes the feed stop feeling account-ranked.
@@ -65,22 +66,27 @@ final class PaladalaRepository: ObservableObject, @unchecked Sendable {
                 diagLog(.recommendation, "Web RCMD failed", details: ["error": "\(error)", "freshIndex": recommendFreshIndex])
             }
 
+            try Task.checkCancellation()
             if let appRcmd = try? await apiClient.appRecommendedVideos(freshIndex: recommendFreshIndex, isRefresh: isRefresh), !appRcmd.isEmpty {
                 return appRcmd
             }
             diagLog(.recommendation, "App RCMD unavailable or empty", details: ["freshIndex": recommendFreshIndex])
 
             if page == 1 {
+                try Task.checkCancellation()
                 if let popular = try? await apiClient.popularVideos(page: page), !popular.isEmpty {
                     return popular
                 }
+                try Task.checkCancellation()
                 if let ranking = try? await apiClient.rankingVideos(), !ranking.isEmpty {
                     return ranking
                 }
+                try Task.checkCancellation()
                 if let weekly = try? await apiClient.weeklyMustWatchVideos(), !weekly.isEmpty {
                     return weekly
                 }
             }
+            try Task.checkCancellation()
             return []
         case .follow:
             return []
@@ -483,11 +489,11 @@ final class PaladalaRepository: ObservableObject, @unchecked Sendable {
         try await apiClient.removeFromWatchLater(aid: aid)
     }
 
-    /// Like (or unlike) a video. The centre-tap heart gesture on
-    /// the inline player calls this with `action=1` for a like and
-    /// `action=2` to clear an existing like. The server response
-    /// is not consumed — the local heart animation is the only
-    /// feedback.
+    func isVideoLiked(video: BiliVideo) async throws -> Bool {
+        try await apiClient.isVideoLiked(bvid: video.bvid, aid: video.aid)
+    }
+
+    /// Use action 1 to like and action 2 to unlike.
     func likeVideo(video: BiliVideo, action: Int) async throws {
         let aid = video.aid > 0 ? video.aid : try await apiClient.videoDetail(bvid: video.bvid).aid
         try await apiClient.likeVideo(aid: aid, action: action)
@@ -535,6 +541,12 @@ final class PaladalaRepository: ObservableObject, @unchecked Sendable {
 
     func favoriteFolders(mid: Int64) async throws -> [FavoriteFolderSummary] {
         try await apiClient.favoriteFolders(mid: mid)
+    }
+
+    func addToFavorites(video: BiliVideo, folderID: Int64) async throws {
+        guard folderID > 0 else { throw BilibiliAPIError.missingIdentity }
+        let aid = video.aid > 0 ? video.aid : try await apiClient.videoDetail(bvid: video.bvid).aid
+        try await apiClient.addToFavorites(aid: aid, folderID: folderID)
     }
 
     func favoriteVideos(mediaID: Int64, page: Int = 1) async throws -> FavoriteFolderVideosPage {

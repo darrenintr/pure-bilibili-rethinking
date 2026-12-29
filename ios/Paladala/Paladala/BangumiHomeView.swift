@@ -44,7 +44,6 @@ struct BangumiHomeView: View {
     /// `MainTab.bangumi` tab and via the profile quick
     /// action.
     @State private var presentedSeasonId: Int64?
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
 
     var body: some View {
         Group {
@@ -60,9 +59,9 @@ struct BangumiHomeView: View {
                 contentView
             }
         }
+        .background(PaladalaTheme.pageBackground)
         .navigationTitle("追番")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.visible, for: .navigationBar)
         .task {
             await load()
         }
@@ -78,36 +77,23 @@ struct BangumiHomeView: View {
     }
 
     private var contentView: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: PaladalaTheme.Spacing.s) {
             weekdayStrip
-                .padding(.horizontal, PaladalaTheme.Spacing.l)
-                .padding(.vertical, PaladalaTheme.Spacing.s)
-                .background(PaladalaTheme.paper)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.hairlineWidth
-                        )
-                }
             ScrollView {
                 if let day = days.first(where: { $0.weekday == selectedWeekday }) {
                     if day.cards.isEmpty {
                         emptyDayView(for: day)
                             .padding(.top, 48)
                     } else {
-                        LazyVStack(spacing: 0) {
+                        LazyVStack(spacing: PaladalaTheme.Spacing.m) {
                             ForEach(day.cards) { card in
                                 BangumiCardRow(card: card) { tapped in
                                     onCardTap(tapped)
                                 }
-                                if card.id != day.cards.last?.id {
-                                    Rectangle()
-                                        .fill(PaladalaTheme.ink.opacity(0.12))
-                                        .frame(height: PaladalaTheme.hairlineWidth)
-                                }
                             }
                         }
+                        .padding(.horizontal, PaladalaTheme.Spacing.content)
+                        .padding(.bottom, PaladalaTheme.Spacing.content)
                     }
                 } else {
                     Text("該日無更新")
@@ -116,74 +102,46 @@ struct BangumiHomeView: View {
                         .padding(.top, 48)
                 }
             }
-            .background(PaladalaTheme.canvas)
         }
     }
 
     private var weekdayStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                ForEach(days) { day in
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            selectedWeekday = day.weekday
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: PaladalaTheme.Spacing.xs) {
+                    HStack(spacing: PaladalaTheme.Spacing.s) {
+                        ForEach(days) { day in
+                            let isSelected = day.weekday == selectedWeekday
+                            Button {
+                                selectedWeekday = day.weekday
+                                Haptics.tap()
+                            } label: {
+                                Text(day.weekdayLabel)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(minHeight: 30)
+                                    .paladalaSelectionChip(isSelected: isSelected, design: .liquidGlass)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                            .id(day.weekday)
                         }
-                        Haptics.tap()
-                    } label: {
-                        weekdayTab(day: day)
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, PaladalaTheme.Spacing.content)
+                .padding(.vertical, PaladalaTheme.Spacing.s)
+            }
+            .onChange(of: selectedWeekday, initial: true) { _, day in
+                proxy.scrollTo(day, anchor: .center)
             }
         }
     }
 
-    private func weekdayTab(day: BangumiDay) -> some View {
-        let isSelected = day.weekday == selectedWeekday
-        return VStack(spacing: 2) {
-            // `weekdayLabel` (e.g. "周一") is sufficient on
-            // its own — the upstream's MM-DD `date` field was
-            // just a redundant second date indicator under
-            // the weekday name, and on a 7-day strip the
-            // weekday + the visible card list already tell
-            // the user which day they're on.  We keep
-            // `BangumiDay.date` in the model for any future
-            // detail / hero surface, but the strip stops
-            // rendering it.
-            Text(day.weekdayLabel)
-                .font(PaladalaTheme.FontRole.labelMono)
-                .foregroundStyle(isSelected ? PaladalaTheme.ink : PaladalaTheme.mutedInk)
-            Rectangle()
-                .fill(isSelected ? PaladalaTheme.ink : Color.clear)
-                .frame(height: 2)
-                .padding(.top, 2)
-        }
-        .padding(.horizontal, PaladalaTheme.Spacing.m)
-        .padding(.vertical, PaladalaTheme.Spacing.s)
-    }
-
     private func emptyDayView(for day: BangumiDay) -> some View {
-        VStack(spacing: 8) {
-            Image(systemName: "calendar")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(PaladalaTheme.mutedInk)
-            Text("\(day.weekdayLabel)暫無番劇更新")
-                .font(PaladalaTheme.FontRole.body)
-                .foregroundStyle(PaladalaTheme.mutedInk)
-        }
+        ContentUnavailableView("\(day.weekdayLabel)暫無番劇更新", systemImage: "calendar")
     }
 
     private var emptyView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "play.rectangle")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(PaladalaTheme.mutedInk)
-            Text("暫無番劇時間表")
-                .font(PaladalaTheme.FontRole.sectionHeader)
-                .foregroundStyle(PaladalaTheme.ink)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(PaladalaTheme.canvas)
+        ContentUnavailableView("暫無番劇時間表", systemImage: "play.rectangle")
     }
 
     private func load(force: Bool = false) async {
@@ -311,6 +269,7 @@ struct BangumiSeasonDetailView: View {
                 Color.clear
             }
         }
+        .background(PaladalaTheme.pageBackground)
         .navigationTitle(detail?.title ?? "番劇詳情")
         .onDisappear {
             // Back navigation never goes through closePgcPlayer —
@@ -335,7 +294,6 @@ struct BangumiSeasonDetailView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.visible, for: .navigationBar)
         .task(id: seasonId) { await load() }
         .sheet(item: $fallbackURL) { wrapped in
             InAppSafariView(url: wrapped.url).ignoresSafeArea()
@@ -354,13 +312,13 @@ struct BangumiSeasonDetailView: View {
                 pgcPlayerPanel(ep: ep)
             }
             ScrollView {
-                VStack(spacing: 0) {
+                VStack(spacing: PaladalaTheme.Spacing.section) {
                     heroView(detail: detail)
                     episodeList(detail: detail)
                 }
+                .padding(PaladalaTheme.Spacing.content)
             }
         }
-        .background(PaladalaTheme.canvas)
     }
 
     /// In-app PGC player panel.  Three states:
@@ -387,19 +345,15 @@ struct BangumiSeasonDetailView: View {
                 pgcPlayerSurface(controller: c)
             }
         }
-        .background(PaladalaTheme.paper)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(PaladalaTheme.ink, style: FillStyle())
-                .frame(height: PaladalaTheme.hairlineWidth)
-        }
+        .background(PaladalaTheme.SemanticColor.card)
     }
 
     private func pgcPlayerHeader(ep: BangumiEpisode) -> some View {
         HStack(spacing: PaladalaTheme.Spacing.m) {
             Image(systemName: "play.circle.fill")
-                .font(.system(size: 28, weight: .regular))
+                .font(PaladalaTheme.FontRole.displayMedium)
                 .foregroundStyle(PaladalaTheme.biliPink)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(ep.indexLabel)
                     .font(PaladalaTheme.FontRole.labelMono)
@@ -414,9 +368,10 @@ struct BangumiSeasonDetailView: View {
                 closePgcPlayer()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PaladalaTheme.mutedInk)
-                    .padding(8)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("關閉播放器")
@@ -459,17 +414,9 @@ struct BangumiSeasonDetailView: View {
                 }
             } label: {
                 Text("在 Safari 開啟")
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .padding(.horizontal, PaladalaTheme.Spacing.m)
-                    .padding(.vertical, PaladalaTheme.Spacing.s)
-                    .background(PaladalaTheme.paper)
-                    .overlay {
-                        Rectangle()
-                            .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                    }
+                    .font(.footnote.weight(.semibold))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
         }
         .padding(.horizontal, PaladalaTheme.Spacing.l)
         .padding(.vertical, PaladalaTheme.Spacing.m)
@@ -514,63 +461,36 @@ struct BangumiSeasonDetailView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(PaladalaTheme.Spacing.l)
-        .background(PaladalaTheme.paper)
+        .padding(PaladalaTheme.Spacing.content)
+        .paladalaCardSurface(.liquidGlass)
     }
 
-    @ViewBuilder
     private func coverThumb(detail: BangumiSeasonDetail) -> some View {
-        if let url = detail.coverURL {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .empty:
-                    Rectangle().fill(PaladalaTheme.coolGray)
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                case .failure:
-                    Rectangle().fill(PaladalaTheme.coolGray)
-                @unknown default:
-                    Rectangle().fill(PaladalaTheme.coolGray)
-                }
-            }
+        ResilientImage(url: detail.coverURL, maximumPixelSize: 384)
             .frame(width: 96, height: 128)
-            .clipped()
-            .overlay {
-                Rectangle()
-                    .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-            }
-        } else {
-            Rectangle()
-                .fill(PaladalaTheme.coolGray)
-                .frame(width: 96, height: 128)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                }
-        }
+            .clipShape(.rect(cornerRadius: PaladalaTheme.Spacing.s))
+            .accessibilityHidden(true)
     }
 
     private func episodeList(detail: BangumiSeasonDetail) -> some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(detail.episodes) { ep in
-                    Button {
-                        Haptics.tap()
-                        onEpisodeTap(ep)
-                    } label: {
-                        episodeRow(ep: ep,
-                                   isSelected: ep.id == selectedEpisode?.id)
-                    }
-                    .buttonStyle(.plain)
-                    if ep.id != detail.episodes.last?.id {
-                        Rectangle()
-                            .fill(PaladalaTheme.ink.opacity(0.12))
-                            .frame(height: PaladalaTheme.hairlineWidth)
-                            .padding(.leading, PaladalaTheme.Spacing.l)
-                    }
+        LazyVStack(spacing: 0) {
+            ForEach(detail.episodes) { ep in
+                let isSelected = ep.id == selectedEpisode?.id
+                Button {
+                    Haptics.tap()
+                    onEpisodeTap(ep)
+                } label: {
+                    episodeRow(ep: ep, isSelected: isSelected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                if ep.id != detail.episodes.last?.id {
+                    Divider()
+                        .padding(.leading, PaladalaTheme.Spacing.content)
                 }
             }
         }
+        .paladalaCardSurface(.liquidGlass)
     }
 
     private func episodeRow(ep: BangumiEpisode, isSelected: Bool) -> some View {
@@ -595,15 +515,20 @@ struct BangumiSeasonDetailView: View {
                 Image(systemName: "play.fill")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(PaladalaTheme.biliPink)
+                    .accessibilityHidden(true)
             } else {
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(PaladalaTheme.mutedInk)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, PaladalaTheme.Spacing.l)
         .padding(.vertical, PaladalaTheme.Spacing.m)
-        .background(isSelected ? PaladalaTheme.biliPink.opacity(0.06) : PaladalaTheme.paper)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.10) : Color.clear,
+            in: .rect(cornerRadius: PaladalaTheme.cardRadius)
+        )
         .contentShape(Rectangle())
     }
 
@@ -830,15 +755,7 @@ struct BangumiSeasonDetailView: View {
     }
 }
 
-/// One row in the bangumi day's card list.  Street Minimal
-/// chrome: cover thumbnail, title, update description, and
-/// a hairline divider between rows.  Tapping the row pushes
-/// an in-app `BangumiSeasonDetailView` onto the root nav
-/// stack so the user gets the full season + episode list
-/// without leaving Paladala.  Tapping a row is the
-/// canonical entry to a per-season surface; falling back
-/// to `shareURL` (via `InAppSafariView`) is reserved for
-/// the in-detail "open in browser" affordance.
+/// Timeline card that opens the season's episode list.
 private struct BangumiCardRow: View {
     let card: BangumiCard
     let onTap: (BangumiCard) -> Void
@@ -850,7 +767,7 @@ private struct BangumiCardRow: View {
         } label: {
             HStack(alignment: .top, spacing: PaladalaTheme.Spacing.m) {
                 cover
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(card.title)
                             .font(PaladalaTheme.FontRole.cardTitle)
@@ -859,11 +776,11 @@ private struct BangumiCardRow: View {
                         Spacer(minLength: 0)
                         if let badge = card.badgeText {
                             Text(badge)
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(PaladalaTheme.biliPink)
+                                .font(PaladalaTheme.FontRole.badge)
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, PaladalaTheme.Spacing.s)
+                                .padding(.vertical, PaladalaTheme.Spacing.xs)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
                         }
                     }
                     Text(card.updateDescription)
@@ -874,50 +791,22 @@ private struct BangumiCardRow: View {
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(PaladalaTheme.mutedInk)
-                    .padding(.top, 4)
+                    .padding(.top, PaladalaTheme.Spacing.xs)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, PaladalaTheme.Spacing.l)
             .padding(.vertical, PaladalaTheme.Spacing.m)
-            .background(PaladalaTheme.paper)
+            .paladalaCardSurface(.liquidGlass)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
     private var cover: some View {
-        if let url = card.coverURL {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .empty:
-                    Rectangle()
-                        .fill(PaladalaTheme.coolGray)
-                case .success(let image):
-                    image.resizable()
-                        .aspectRatio(contentMode: .fill)
-                case .failure:
-                    Rectangle()
-                        .fill(PaladalaTheme.coolGray)
-                @unknown default:
-                    Rectangle()
-                        .fill(PaladalaTheme.coolGray)
-                }
-            }
+        ResilientImage(url: card.coverURL, maximumPixelSize: 288)
             .frame(width: 88, height: 60)
-            .clipped()
-            .overlay {
-                Rectangle()
-                    .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-            }
-        } else {
-            Rectangle()
-                .fill(PaladalaTheme.coolGray)
-                .frame(width: 88, height: 60)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                }
-        }
+            .clipShape(.rect(cornerRadius: PaladalaTheme.Spacing.s))
+            .accessibilityHidden(true)
     }
 }
 

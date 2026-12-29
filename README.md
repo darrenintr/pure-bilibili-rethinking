@@ -38,6 +38,17 @@ See [docs/revival/PLAN.md](docs/revival/PLAN.md) for the roadmap and interface r
 Playback stays on AVPlayer; IJKPlayer/FFmpeg work is parked on the
 `parked/ijkplayer-ffmpeg` branch.
 
+## Playback acceleration and credits
+
+Paladala’s native multi-connection loader is based on
+[MrTangLuyao’s Bilibili-thread-ripper](https://github.com/MrTangLuyao/Bilibili-thread-ripper).
+Thanks to MrTangLuyao and all contributors for the parallel HTTP Range and
+multi-CDN scheduling design. The [MIT notice](ios/Paladala/Paladala/BTR-LICENSE) is included in the app.
+
+Under **我的 → 外掛中心 → BTR 多連線加速**, automatic mode is enabled by default.
+It lets AVPlayer try direct playback first and takes over on sustained stalls or
+direct playback failures. You can also choose a per-segment limit of 1–8 connections or turn BTR off.
+
 ## License
 
 See [LICENSE](LICENSE).

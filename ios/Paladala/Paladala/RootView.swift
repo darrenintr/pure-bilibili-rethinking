@@ -1,13 +1,12 @@
 import SwiftUI
-import DesignSystem
 
 struct RootView: View {
     let repository: PaladalaRepository
+    let homeModel: HomeViewModel
+    @AppStorage(GlassStyle.storageKey) private var glassStyle: GlassStyle = .liquid
 
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var networkMonitor: NetworkMonitor
-    @EnvironmentObject private var miniPlayerStore: MiniPlayerStore
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("paladala.didOnboard") private var didOnboard: Bool = false
     /// Timestamp of the most recent transition out of `.active`
@@ -21,19 +20,6 @@ struct RootView: View {
     /// video they try to play after the screen has been
     /// locked for more than a few seconds.
     @State private var lastBackgroundAt: Date?
-    /// One-shot gate for the OnboardingView presentation.
-    /// Flipped to `true` from `onAppear` so the
-    /// `fullScreenCover` binding only evaluates after the
-    /// first frame has rendered.  Previously the binding
-    /// was `!didOnboard` evaluated on every body call —
-    /// that pushed the OnboardingView onto the screen
-    /// before any other init could claim the first frame.
-    @State private var hasPresentedFirstFrame: Bool = false
-    /// One-shot app opening overlay. It is mounted above the
-    /// root shell only for the first launch moment, then removed
-    /// from the hierarchy so it cannot intercept navigation,
-    /// sheets, or video gestures.
-    @State private var isOpeningAnimationVisible: Bool = true
     /// The threshold above which a background → foreground
     /// transition is treated as "long" and triggers a proxy
     /// teardown.  Picked at 5 s: shorter than that and we
@@ -53,30 +39,15 @@ struct RootView: View {
             PaladalaTheme.canvas
                 .ignoresSafeArea()
 
-            Group {
-                if horizontalSizeClass == .regular {
-                    PadRootView(repository: repository)
-                } else {
-                    PhoneRootView(repository: repository)
-                }
+            if didOnboard {
+                AppTabs(homeModel: homeModel, repository: repository)
+            } else {
+                OnboardingView { didOnboard = true }
             }
         }
         .onAppear {
-            // First frame has been rendered.  This is the
-            // canonical "time to first frame" anchor — anything
-            // visible on screen from here onward is post-load
-            // and gets attributed to interactive time, not
-            // cold-start time.
             LaunchMetrics.shared.mark(.firstRootViewAppeared)
             router.consumePendingIntentRoute()
-            // Flip the OnboardingView gate so the fullScreenCover
-            // can present after this frame.  Deferred from
-            // initial body eval so a fresh launch that hasn't
-            // onboarded yet doesn't pay the OnboardingView
-            // construction cost on the cold-start critical path.
-            if !hasPresentedFirstFrame {
-                hasPresentedFirstFrame = true
-            }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -135,28 +106,14 @@ struct RootView: View {
                 .presentationDragIndicator(.visible)
         }
         .paladalaToggleStyle()
-        .fullScreenCover(isPresented: Binding(
-            get: { hasPresentedFirstFrame && !didOnboard },
-            set: { newValue in
-                if newValue == false { didOnboard = true }
-            }
-        )) {
-            OnboardingView()
-        }
-        .overlay(alignment: .top) {
-            OfflineBanner()
-                .animation(.easeOut(duration: 0.18),
-                           value: networkMonitorIsOnline)
-        }
-        .overlay {
-            if isOpeningAnimationVisible {
-                SplashView {
-                    isOpeningAnimationVisible = false
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if didOnboard {
+                OfflineBanner()
+                    .allowsHitTesting(false)
+                    .animation(.easeOut(duration: 0.18), value: networkMonitorIsOnline)
             }
         }
+        .environment(\.paladalaGlassStyle, glassStyle)
     }
 
     private func handle(_ url: URL) {
@@ -196,58 +153,8 @@ struct RootView: View {
     }
 }
 
-private struct PhoneRootView: View {
-    let repository: PaladalaRepository
-    @EnvironmentObject private var router: AppRouter
-    /// Single shared namespace for the hero / zoom transition
-    /// between the feed grids and `VideoDetailView`. Declared
-    /// at the nav-stack root so the same namespace is visible
-    /// to both the source (cards in the feed tabs) and the
-    /// destination (`VideoDetailView`).
-    @Namespace private var heroNamespace
-
-    var body: some View {
-            TabView(selection: $router.selectedTab) {
-                Tab(MainTab.home.title, systemImage: MainTab.home.symbolName, value: MainTab.home) {
-                    LazyTabNavStack(tag: MainTab.home, activeTag: router.selectedTab, path: $router.homePath) {
-                        HomeView(repository: repository, heroNamespace: heroNamespace)
-                            .paladalaNavDestinations(repository: repository, heroNamespace: heroNamespace)
-                    }
-                }
-                Tab(MainTab.dynamic.title, systemImage: MainTab.dynamic.symbolName, value: MainTab.dynamic) {
-                    LazyTabNavStack(tag: MainTab.dynamic, activeTag: router.selectedTab, path: $router.dynamicPath) {
-                        DynamicFeedView(repository: repository, heroNamespace: heroNamespace)
-                            .paladalaNavDestinations(repository: repository, heroNamespace: heroNamespace)
-                    }
-                }
-                Tab(MainTab.live.title, systemImage: MainTab.live.symbolName, value: MainTab.live) {
-                    LazyTabNavStack(tag: MainTab.live, activeTag: router.selectedTab, path: $router.livePath) {
-                        LiveRoomsView(repository: repository)
-                            .paladalaNavDestinations(repository: repository, heroNamespace: heroNamespace)
-                    }
-                }
-                Tab(MainTab.profile.title, systemImage: MainTab.profile.symbolName, value: MainTab.profile) {
-                    LazyTabNavStack(tag: MainTab.profile, activeTag: router.selectedTab, path: $router.profilePath) {
-                        ProfileSettingsView(repository: repository)
-                            .paladalaNavDestinations(repository: repository, heroNamespace: heroNamespace)
-                    }
-                }
-                // iOS 26 native search tab — the magnifier separates
-                // into its own capsule at the trailing edge of the
-                // tab bar and expands with the system's Liquid Glass
-                // morph, auto-focusing the `.searchable` inside.
-                Tab(value: MainTab.search, role: .search) {
-                    NavigationStack(path: $router.searchPath) {
-                        SearchTabView(repository: repository, heroNamespace: heroNamespace)
-                            .paladalaNavDestinations(repository: repository, heroNamespace: heroNamespace)
-                    }
-                }
-            }
-            .paladalaTabBarBehavior()
-    }
-}
-
-private struct PadRootView: View {
+private struct AppTabs: View {
+    let homeModel: HomeViewModel
     let repository: PaladalaRepository
     @EnvironmentObject private var router: AppRouter
     @Namespace private var heroNamespace
@@ -262,7 +169,7 @@ private struct PadRootView: View {
         TabView(selection: $router.selectedTab) {
             Tab(MainTab.home.title, systemImage: MainTab.home.symbolName, value: MainTab.home) {
                 LazyTabNavStack(tag: MainTab.home, activeTag: router.selectedTab, path: $router.homePath) {
-                    HomeView(repository: repository, heroNamespace: heroNamespace, iPadColumns: 3)
+                    HomeView(repository: repository, model: homeModel, heroNamespace: heroNamespace, iPadColumns: 3)
                         .paladalaNavDestinations(repository: repository, heroNamespace: heroNamespace)
                 }
             }
@@ -296,11 +203,12 @@ private struct PadRootView: View {
             }
         }
         .tabViewStyle(.sidebarAdaptable)
+        .paladalaTabBarBehavior()
     }
 }
 
 /// Animation contract for tab → tab screen swaps. Centralised
-/// here so the iPad sidebar (`PadRootView.selectedView`), the
+/// here so the iPad sidebar, the
 /// phone tab bar, and any future navigation root all use the
 /// same crossfade + slight scale curve.  Tweak the curve in one
 /// place and the whole app picks it up.

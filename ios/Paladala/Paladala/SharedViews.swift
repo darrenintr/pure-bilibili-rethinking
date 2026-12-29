@@ -1,6 +1,14 @@
 import ImageIO
 import SwiftUI
-import DesignSystem
+
+extension RandomAccessCollection where Element: Identifiable {
+    /// Check only the current page's trailing rows when a cell appears.
+    /// A row from a previous refresh can appear after its index changed.
+    func isNearEnd(_ item: Element, within count: Int) -> Bool {
+        guard count > 0 else { return false }
+        return suffix(count).contains { $0.id == item.id }
+    }
+}
 
 struct VideoCard: View {
     let video: BiliVideo
@@ -19,8 +27,6 @@ struct VideoCard: View {
     /// rows) pass `nil` and the cover renders as before.
     let heroNamespace: Namespace.ID?
 
-    @AppStorage("paladala.designVariant") private var designVariant: DesignVariant = .expressive
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
 
     /// Convenience init for call sites that don't need the
     /// context menu or hero transition. Matches the original
@@ -57,19 +63,7 @@ struct VideoCard: View {
             }
     }
 
-    /// The app renders only the native iOS card now — the
-    /// Street and Expressive bodies are deleted.
     private var contentView: some View {
-        iosNativeBody
-    }
-
-    /// iOS Native body — 純蘋果原生視頻卡片
-    /// - 16:9 封面 + 16pt 連續圓角（行業標準比例）
-    /// - 17pt SF Pro headline 標題
-    /// - UP 名 15pt subheadline + 20pt 圓形 avatar（首字母 placeholder）
-    /// - 統計行合併為一行：`▶ 5.6K · 💬 0 · 2 週前`，12pt caption
-    /// - 0 硬陰影，0 黑邊，0 自定義顏色
-    private var iosNativeBody: some View {
         Button {
             Analytics.log("card_select", [
                 "bvid": video.id,
@@ -93,10 +87,7 @@ struct VideoCard: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(
-                                .black.opacity(0.75),
-                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            )
+                            .background(.black.opacity(0.72), in: Capsule())
                             .padding(8)
                     }
                 VStack(alignment: .leading, spacing: 4) {
@@ -143,48 +134,15 @@ struct VideoCard: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 }
-                .padding(.horizontal, 4)
-                .padding(.bottom, PaladalaTheme.Spacing.s)
+                .padding(.horizontal, PaladalaTheme.Spacing.m)
+                .padding(.bottom, PaladalaTheme.Spacing.m)
             }
-            .paladalaGlassSurface(
-                in: RoundedRectangle(
-                    cornerRadius: PaladalaTheme.cornerRadius,
-                    style: .continuous
-                )
-            )
+            .paladalaCardSurface(.liquidGlass)
             .contentShape(Rectangle())
         }
     }
 
-    /// The cover image, kept as a property so we can apply the
-    /// hero-source modifier without duplicating the modifier
-    /// chain in two places.
-    ///
-    /// Sizing story (this is the third rewrite — see commit
-    /// history): the box must report a *deterministic* height to
-    /// the parent `LazyVGrid` cell so the cell's text rows
-    /// (title / owner / counts, all pinned to fixed heights) get
-    /// stacked below the cover instead of being painted on top
-    /// of the next row's cover.
-    ///
-    /// - `Rectangle().fill(.clear)` is a `Shape` and proposes a
-    ///   non-zero intrinsic size to its parent. `Color.clear` is
-    ///   a `Color` wrapped as `View` and its intrinsic size
-    ///   collapses to zero on iPad horizontal + sidebar layouts,
-    ///   so `aspectRatio` has nothing to derive a height from.
-    /// - `.aspectRatio(16/10, .fit)` then locks the rectangle to
-    ///   a 16:10 box; the `.frame(maxWidth: .infinity)` above
-    ///   gives it the column's full width, so height becomes
-    ///   `width * 10/16` deterministically.
-    /// - `CoverImage` (a `ZStack` of placeholder + `Image`) is
-    ///   overlaid into that fixed box. We force it to fill via
-    ///   `maxWidth:.infinity, maxHeight:.infinity` because
-    ///   ZStacks don't fill by default. The internal
-    ///   `Image(uiImage:)` already does `.scaledToFill() + .clipped()`
-    ///   so every source aspect ratio (16:9, 4:3, 1:1) gets
-    ///   cropped to the 16:10 box.
-    /// - The image stays flush to the card border; Street Minimal
-    ///   deliberately avoids a nested image frame or corner mask.
+    // A fixed aspect-ratio shape reserves space before the image arrives.
     private var coverImage: some View {
         Rectangle()
             .fill(.clear)
@@ -235,7 +193,6 @@ private struct VideoContextMenuIfAvailable: ViewModifier {
 struct LiveRoomCard: View {
     let room: BiliLiveRoom
 
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
     @EnvironmentObject private var router: AppRouter
 
     var body: some View {
@@ -244,64 +201,20 @@ struct LiveRoomCard: View {
             router.openLive(room)
         } label: {
             VStack(alignment: .leading, spacing: 0) {
-                ZStack(alignment: .topLeading) {
-                    // See `VideoCard.coverImage` for the sizing story.
-                    // Same Rectangle() + .aspectRatio(16/10, .fit)
-                    // pattern — without the explicit Shape container,
-                    // CoverImage's ZStack of Rectangle+Image can
-                    // collapse to placeholder size on first paint
-                    // (before the URL image lands) and the grid cell
-                    // reports a tiny height to the parent, causing
-                    // the LIVE badge to be painted on top of the
-                    // next row's cover.
-                    Rectangle()
-                        .fill(.clear)
-                        .aspectRatio(16 / 10, contentMode: .fit)
-                        .frame(maxWidth: .infinity)
-                        .overlay(
-                            CoverImage(url: room.coverURL)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        )
-                        .clipped()
-                    liveBadge
-                        .padding(12)
-                        // Apple's recommended "live" affordance —
-                        // the SF Symbol pulses on a continuous loop
-                        // so the user can spot a live card at a
-                        // glance during a fast scroll. We apply the
-                        // effect to a hidden SF Symbol inside the
-                        // same container because `.symbolEffect(.pulse)`
-                        // on `Text` itself is a no-op; the visible
-                        // "LIVE" label keeps its typography, the
-                        // pulse animates the dot to the right.
-                        .overlay(alignment: .trailing) {
-                            Image(systemName: "circle.fill")
-                                .font(.system(size: 6))
-                                .foregroundStyle(.white)
-                                // `.repeat(.continuous)` is iOS 18+
-                                // (deployment target is 17.5). On
-                                // iOS 17 the default `.symbolEffect
-                                // (.pulse)` plays once and stops;
-                                // the dot then sits static on a
-                                // live card. That's still better
-                                // than no badge at all.
-                                .symbolEffect(.pulse)
-                                .padding(.trailing, 3)
-                                .accessibilityHidden(true)
-                        }
-                }
-                .overlay(alignment: .bottom) {
-                    // The Street hairline separator under the cover.
-                    // iOS Native uses the theme's borderWidth (0.5pt)
-                    // which on iOS Native is the system separator
-                    // — already integrated into the rounded card via
-                    // `paladalaCardSurface`, so we skip it there.
-                    if PaladalaTheme.activeVariant != .iosNative {
-                        Rectangle()
-                            .fill(PaladalaTheme.ink)
-                            .frame(height: PaladalaTheme.borderWidth)
+                Rectangle()
+                    .fill(.clear)
+                    .aspectRatio(16 / 10, contentMode: .fit)
+                    .overlay { CoverImage(url: room.coverURL) }
+                    .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: .continuous))
+                    .overlay(alignment: .topLeading) {
+                        Text("直播中")
+                            .font(PaladalaTheme.FontRole.badge)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, PaladalaTheme.Spacing.s)
+                            .padding(.vertical, PaladalaTheme.Spacing.xs)
+                            .background(.red, in: Capsule())
+                            .padding(PaladalaTheme.Spacing.s)
                     }
-                }
                 VStack(alignment: .leading, spacing: 8) {
                     Text(room.title)
                         .font(.headline)
@@ -309,59 +222,22 @@ struct LiveRoomCard: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, minHeight: 48, alignment: .topLeading)
-                    Text("\(room.hostName) - \(room.areaName)")
+                    Text("\(room.hostName) · \(room.areaName)")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    HStack(spacing: 4) {
-                        // Red dot for "live" — HIG convention; brand
-                        // pink is reserved for action affordances.
-                        Circle()
-                            .fill(.red)
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                        Text("\(room.viewerCount.compactCount) watching")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
+                    Label("\(room.viewerCount.compactCount) 人觀看", systemImage: "person.2")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(16)
+                .padding(PaladalaTheme.Spacing.m)
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .paladalaCardSurface(materialDesign)
+            .paladalaCardSurface(.liquidGlass)
             .contentShape(Rectangle())
         }
         .frame(maxWidth: .infinity)
         .buttonStyle(PaladalaPressBounceButtonStyle())
-    }
-
-    /// Street-styled "LIVE" badge: mono-cap label, pink fill, 1.5pt
-    /// ink border, no rounding.  iOS Native swaps to a red capsule
-    /// with white text (HIG convention for live indicators — see
-    /// Twitch / Apple TV live rows).
-    @ViewBuilder
-    private var liveBadge: some View {
-        if PaladalaTheme.usesNativeLayout {
-            HStack(spacing: 4) {
-                Text("LIVE")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.white)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(.red, in: Capsule())
-        } else {
-            Text("LIVE")
-                .font(PaladalaTheme.FontRole.labelMono)
-                .foregroundStyle(PaladalaTheme.paper)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(PaladalaTheme.biliPink)
-                .overlay {
-                    Rectangle()
-                        .stroke(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                }
-        }
     }
 }
 
@@ -369,13 +245,6 @@ struct CoverImage: View {
     let url: URL?
 
     var body: some View {
-        // We pull the image bytes through a small URLSession-backed loader
-        // rather than the built-in `AsyncImage`. AsyncImage is notoriously
-        // flaky on slow / flaky networks — once it lands in the failure
-        // phase there is no way to retry, and the system image cache keeps
-        // the broken placeholder around. The custom loader keeps trying
-        // (with a short back-off) and refreshes when `url` changes.
-        // Note: no `.clipped()` here — the caller owns the final crop.
         ResilientImage(url: url)
     }
 }
@@ -384,25 +253,26 @@ struct ResilientImage: View {
     let url: URL?
     var maximumPixelSize: Int = 720
 
-    @State private var image: UIImage?
-    @State private var attempts = 0
-    @State private var loadedURL: URL?
+    private struct Resolution {
+        let request: CoverImagePipeline.Request
+        let image: UIImage?
+    }
 
-    private let maxAttempts = 3
+    @State private var resolution: Resolution?
 
     var body: some View {
+        let request = url.map { CoverImagePipeline.Request(url: $0, maximumPixelSize: maximumPixelSize) }
+        let current = resolution?.request == request ? resolution : nil
+
         ZStack {
             Rectangle()
                 .fill(Color(uiColor: .tertiarySystemGroupedBackground))
-            if let image {
+            if let image = current?.image {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
                     .clipped()
-            } else if attempts >= maxAttempts {
-                // Permanent failure placeholder so the cell still has
-                // visible affordance instead of looking like a still-
-                // loading skeleton forever.
+            } else if request == nil || current != nil {
                 Image(systemName: "photo")
                     .font(.title3)
                     .foregroundStyle(.secondary)
@@ -410,73 +280,82 @@ struct ResilientImage: View {
                 ProgressView()
             }
         }
-        .task(id: url) {
-            await load()
+        .task(id: request) {
+            await load(for: request)
         }
     }
 
-    private func load() async {
-        // We deliberately do NOT reset `image` here.  The
-        // `.task(id: url)` modifier re-fires on every view
-        // appearance — including `LazyVStack` recycles that
-        // hand us back the same URL identity.  Resetting the
-        // `@State` causes a visible placeholder flash on
-        // fast scroll even when the pipeline's actor cache
-        // would have served the image instantly.  Leave the
-        // previous render in place; the in-flight task will
-        // overwrite it if a fresher copy arrives.
-
-        guard let url else {
-            return
+    private func load(for request: CoverImagePipeline.Request?) async {
+        guard !Task.isCancelled else { return }
+        if let resolution {
+            // A lazy cell can reappear with the same resolved image.
+            if resolution.request != request {
+                self.resolution = nil
+            } else if resolution.image != nil {
+                return
+            }
         }
+        guard let request else { return }
 
-        if loadedURL != url {
-            loadedURL = url
-            attempts = 0
-        }
-
-        while attempts < maxAttempts && !Task.isCancelled {
-            attempts += 1
-
+        let maxAttempts = 3
+        for attempt in 1...maxAttempts {
             do {
-                image = try await CoverImagePipeline.shared.image(
-                    for: url,
-                    maximumPixelSize: maximumPixelSize
-                )
+                let image = try await CoverImagePipeline.shared.image(for: request)
+                try Task.checkCancellation()
+                resolution = Resolution(request: request, image: image)
                 return
             } catch is CancellationError {
                 return
             } catch {
-                guard attempts < maxAttempts else { return }
-                try? await Task.sleep(for: .milliseconds(250 * attempts))
+                guard !Task.isCancelled else { return }
+                if attempt < maxAttempts {
+                    try? await Task.sleep(for: .milliseconds(250 * attempt))
+                }
             }
         }
+        resolution = Resolution(request: request, image: nil)
     }
 }
 
-private actor CoverImagePipeline {
-    static let shared = CoverImagePipeline()
+actor CoverImagePipeline {
+    static let shared: CoverImagePipeline = {
+        let session = makeSession()
+        return CoverImagePipeline { request in
+            try await fetchImage(for: request, session: session)
+        }
+    }()
 
-    private struct RequestKey: Hashable {
+    struct Request: Hashable, Sendable {
         let url: URL
         let maximumPixelSize: Int
+
+        init(url: URL, maximumPixelSize: Int) {
+            self.url = url
+            self.maximumPixelSize = min(1_200, max(96, maximumPixelSize))
+        }
 
         var cacheKey: NSString {
             "\(url.absoluteString)#px=\(maximumPixelSize)" as NSString
         }
     }
 
-    private let memoryCache = NSCache<NSString, UIImage>()
-    private let session: URLSession
-    private var inFlight: [RequestKey: Task<UIImage, Error>] = [:]
+    private struct Flight {
+        let generation: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<UIImage, Error>]
+    }
 
-    private init() {
-        // Street's single-column feed uses fewer simultaneous thumbnails.
-        // A 96 MB decoded-image budget avoids the former 192 MB peak while
-        // retaining roughly two to three screens of 720 px covers.
+    private let memoryCache = NSCache<NSString, UIImage>()
+    private let fetch: @Sendable (Request) async throws -> UIImage
+    private var inFlight: [Request: Flight] = [:]
+
+    init(fetch: @escaping @Sendable (Request) async throws -> UIImage) {
+        self.fetch = fetch
         memoryCache.countLimit = 240
         memoryCache.totalCostLimit = 96 * 1_024 * 1_024
+    }
 
+    private static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
         configuration.urlCache = URLCache(
             memoryCapacity: 32 * 1_024 * 1_024,
@@ -490,51 +369,81 @@ private actor CoverImagePipeline {
         // scroll on the Music grid where ~30 cells mount in a
         // single runloop tick.
         configuration.httpMaximumConnectionsPerHost = 12
-        session = URLSession(configuration: configuration)
+        return URLSession(configuration: configuration)
     }
 
-    func image(
-        for url: URL,
-        maximumPixelSize requestedPixelSize: Int
-    ) async throws -> UIImage {
-        let maximumPixelSize = min(1_200, max(96, requestedPixelSize))
-        let key = RequestKey(url: url, maximumPixelSize: maximumPixelSize)
-
-        if let cached = memoryCache.object(forKey: key.cacheKey) {
+    func image(for request: Request) async throws -> UIImage {
+        try Task.checkCancellation()
+        if let cached = memoryCache.object(forKey: request.cacheKey) {
             return cached
         }
 
-        if let existing = inFlight[key] {
-            return try await existing.value
+        let waiterID = UUID()
+        let image = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<UIImage, Error>) in
+                guard !Task.isCancelled else {
+                    waiter.resume(throwing: CancellationError())
+                    return
+                }
+                if let cached = memoryCache.object(forKey: request.cacheKey) {
+                    waiter.resume(returning: cached)
+                    return
+                }
+                addWaiter(waiter, id: waiterID, for: request)
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID, for: request) }
+        }
+        try Task.checkCancellation()
+        return image
+    }
+
+    private func addWaiter(_ waiter: CheckedContinuation<UIImage, Error>, id: UUID, for request: Request) {
+        if inFlight[request] != nil {
+            inFlight[request]?.waiters[id] = waiter
+            return
         }
 
-        let task = Task<UIImage, Error> {
-            try await Self.fetchImage(
-                url: url,
-                maximumPixelSize: maximumPixelSize,
-                session: session
-            )
+        let task = Task {
+            let result: Result<UIImage, Error>
+            do {
+                try Task.checkCancellation()
+                result = .success(try await fetch(request))
+            } catch {
+                result = .failure(error)
+            }
+            finish(request, generation: id, with: result)
         }
-        inFlight[key] = task
+        inFlight[request] = Flight(generation: id, task: task, waiters: [id: waiter])
+    }
 
-        do {
-            let decoded = try await task.value
-            inFlight[key] = nil
-            let cost = decoded.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
-            memoryCache.setObject(decoded, forKey: key.cacheKey, cost: cost)
-            return decoded
-        } catch {
-            inFlight[key] = nil
-            throw error
+    private func cancelWaiter(id: UUID, for request: Request) {
+        guard let waiter = inFlight[request]?.waiters.removeValue(forKey: id) else { return }
+        if inFlight[request]?.waiters.isEmpty == true {
+            inFlight.removeValue(forKey: request)?.task.cancel()
+        }
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func finish(_ request: Request, generation: UUID, with result: Result<UIImage, Error>) {
+        // An abandoned fetch can finish after a new fetch for the same cover starts.
+        guard inFlight[request]?.generation == generation,
+              let flight = inFlight.removeValue(forKey: request) else { return }
+
+        if case .success(let image) = result {
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+            memoryCache.setObject(image, forKey: request.cacheKey, cost: cost)
+        }
+        for waiter in flight.waiters.values {
+            waiter.resume(with: result)
         }
     }
 
     nonisolated private static func fetchImage(
-        url: URL,
-        maximumPixelSize: Int,
+        for imageRequest: Request,
         session: URLSession
     ) async throws -> UIImage {
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: imageRequest.url)
         request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
@@ -542,6 +451,7 @@ private actor CoverImagePipeline {
         )
 
         let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             throw URLError(.badServerResponse)
@@ -549,7 +459,7 @@ private actor CoverImagePipeline {
 
         guard let decoded = Self.downsample(
             data: data,
-            maximumPixelSize: maximumPixelSize
+            maximumPixelSize: imageRequest.maximumPixelSize
         ) else {
             throw URLError(.cannotDecodeContentData)
         }
@@ -589,7 +499,7 @@ struct MetricPill: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .paladalaGlassSurface(in: Capsule())
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
     }
 }
 
@@ -666,10 +576,7 @@ struct ErrorBanner: View {
             }
         }
         .padding(12)
-        .paladalaGlassSurface(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            tint: Color(uiColor: .systemRed).opacity(0.12)
-        )
+        .paladalaCardSurface(.liquidGlass, tint: Color(uiColor: .systemRed).opacity(0.10))
     }
 
 }
@@ -890,17 +797,13 @@ extension Notification.Name {
 
 // MARK: - Skeletons
 
-/// Grid of skeleton placeholders shown while the first feed page is
-/// loading. Street Minimal uses static solid blocks rather than a
-/// perpetual gradient shimmer. This removes an always-animating layer
-/// while keeping the placeholder geometry identical to the real card.
+/// Static loading placeholders use the same geometry and fill as the feed.
 struct SkeletonGrid: View {
     var columns: Int = 2
     var cardCount: Int = 6
     var columnSpacing: CGFloat = 12
     var rowSpacing: CGFloat = 12
 
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
 
     var body: some View {
         LazyVGrid(
@@ -912,9 +815,13 @@ struct SkeletonGrid: View {
         ) {
             ForEach(0..<cardCount, id: \.self) { _ in
                 SkeletonCard()
-                    .paladalaCardSurface(materialDesign)
+                    .background(PaladalaTheme.cardBackground, in: RoundedRectangle(
+                        cornerRadius: PaladalaTheme.cardRadius, style: .continuous
+                    ))
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("載入中")
     }
 }
 
@@ -986,10 +893,14 @@ struct BangumiErrorView: View {
                 .font(PaladalaTheme.FontRole.bodySmall)
                 .foregroundStyle(PaladalaTheme.mutedInk)
                 .multilineTextAlignment(.center)
-            HStack(spacing: PaladalaTheme.Spacing.m) {
-                retryButton
-                if let fallback {
-                    fallbackButton(label: fallback.label, action: fallback.action)
+            PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: 4) {
+                HStack(spacing: PaladalaTheme.Spacing.m) {
+                    Button("重試", action: retry)
+                        .paladalaButton(prominent: true)
+                    if let fallback {
+                        Button(fallback.label, action: fallback.action)
+                            .paladalaButton()
+                    }
                 }
             }
         }
@@ -998,65 +909,22 @@ struct BangumiErrorView: View {
         .background(PaladalaTheme.canvas)
     }
 
-    private var retryButton: some View {
-        Button {
-            retry()
-        } label: {
-            Text("重試")
-                .font(PaladalaTheme.FontRole.labelMono)
-                .foregroundStyle(PaladalaTheme.ink)
-                .padding(.horizontal, PaladalaTheme.Spacing.l)
-                .padding(.vertical, PaladalaTheme.Spacing.s)
-                .background(PaladalaTheme.paper)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func fallbackButton(label: String, action: @escaping () -> Void) -> some View {
-        Button {
-            action()
-        } label: {
-            Text(label)
-                .font(PaladalaTheme.FontRole.labelMono)
-                .foregroundStyle(PaladalaTheme.mutedInk)
-                .padding(.horizontal, PaladalaTheme.Spacing.l)
-                .padding(.vertical, PaladalaTheme.Spacing.s)
-                .background(PaladalaTheme.paper)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(PaladalaTheme.mutedInk, lineWidth: PaladalaTheme.borderWidth)
-                }
-        }
-        .buttonStyle(.plain)
-    }
 }
 
-/// Single skeleton card. Its square blocks mirror the cover and text
-/// regions without material, blur, gradient, or infinite animation.
 struct SkeletonCard: View {
+    private let fill = Color(uiColor: .tertiarySystemFill)
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Rectangle()
-                .fill(PaladalaTheme.coolGray)
+            RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: .continuous)
+                .fill(fill)
                 .aspectRatio(16 / 10, contentMode: .fit)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(PaladalaTheme.ink)
-                        .frame(height: PaladalaTheme.borderWidth)
-                }
-            VStack(alignment: .leading, spacing: 10) {
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
-                    .frame(height: 14)
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
-                    .frame(width: 112, height: 12)
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+                Capsule().fill(fill).frame(height: 16)
+                Capsule().fill(fill).frame(maxWidth: 144).frame(height: 14)
+                Capsule().fill(fill).frame(maxWidth: 208).frame(height: 11)
             }
-            .padding(16)
+            .padding(PaladalaTheme.Spacing.m)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }

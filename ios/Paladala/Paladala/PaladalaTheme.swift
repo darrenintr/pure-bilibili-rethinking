@@ -1,8 +1,6 @@
 import SwiftUI
-import DesignSystem
 
-/// Shipping design choices. Existing installations migrate to Expressive once;
-/// subsequent choices remain persisted under `paladala.designVariant`.
+/// Legacy raw values remain decodable for settings migration.
 enum DesignVariant: String, CaseIterable, Identifiable, Sendable {
     case classic
     case streetRedesign
@@ -51,14 +49,11 @@ enum DesignVariant: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// User-selectable glass treatment applied to cards, pills,
-/// chips, banners and the mini player — a five-step ladder
-/// mirroring Apple's own material thickness scale, topped by
-/// iOS 26's Liquid Glass: `clear` (no material), `ultraThin`,
-/// `frosted` (.regularMaterial), `thick` (.thickMaterial) and
-/// `liquid` (.glassEffect). Below iOS 26 `liquid` falls back
-/// to `frosted`.
+/// Shared by both preference editors and all custom glass surfaces.
+/// Raw values remain stable across launches and iCloud preference updates.
 enum GlassStyle: String, CaseIterable, Identifiable, Sendable {
+    static let storageKey = "paladala.glassStyle"
+
     case clear
     case ultraThin
     case frosted
@@ -88,13 +83,11 @@ enum GlassStyle: String, CaseIterable, Identifiable, Sendable {
         case .ultraThin: "超薄玻璃"
         case .frosted: "毛玻璃"
         case .thick: "厚玻璃"
-        case .liquid: "液體玻璃"
+        case .liquid: "液態玻璃"
         }
     }
 
-    /// The system material for the four frosted levels; `nil`
-    /// for `clear` (plain secondarySystemFill) and `liquid`
-    /// (handled by `.glassEffect`).
+    /// Liquid Glass and opaque controls are rendered separately.
     var material: Material? {
         switch self {
         case .clear: nil
@@ -116,41 +109,11 @@ enum GlassStyle: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum PaladalaTheme {
-    // MARK: - Active variant
-    //
-    // `nonisolated(unsafe)` because every read is a value-typed
-    // load (Color / CGFloat / Font — atomic on word-sized
-    // copies) and the only writer is the settings toggle on
-    // the main actor. Swift 6 strict concurrency refuses plain
-    // `static var` outside an actor; this is the documented
-    // escape hatch for "I know what I'm doing" globals.
-    nonisolated(unsafe) static var activeVariant: DesignVariant = .iosNative
-
-    /// Apply a new variant. Called from the Settings toggle and
-    /// from `PaladalaApp.init` on launch.  The native iOS look
-    /// is the only design, so the value is pinned to it.
-    static func apply(_ variant: DesignVariant) {
-        activeVariant = .iosNative
-    }
-
-    /// Persisted glass treatment ("paladala.glassStyle").
-    /// Read at modifier-application time — cheap UserDefaults
-    /// read, consistent with how other appearance prefs work.
-    static var glassStyle: GlassStyle {
-        GlassStyle(rawValue: UserDefaults.standard.string(forKey: "paladala.glassStyle") ?? "") ?? .liquid
-    }
+    // Only the native layout ships. Legacy preference changes must not
+    // rebuild the root scene or generate unused light and dark palettes.
+    static let activeVariant: DesignVariant = .iosNative
 
     static var usesNativeLayout: Bool { true }
-    nonisolated(unsafe) static var expressiveTheme = DSTheme.paladala
-
-    static func expressiveColor(_ role: @escaping @Sendable (DSScheme) -> DSRGB) -> Color {
-        let theme = expressiveTheme
-        return Color(uiColor: UIColor { traits in
-            let rgb = role(traits.userInterfaceStyle == .dark ? theme.dark.scheme : theme.light.scheme)
-            return UIColor(red: Double(rgb.r) / 255, green: Double(rgb.g) / 255,
-                           blue: Double(rgb.b) / 255, alpha: 1)
-        })
-    }
 
     // MARK: - Brand colors (variant-agnostic)
     /// Brand accent — now maps to the system accent color so the
@@ -193,7 +156,7 @@ enum PaladalaTheme {
     }
     static var cardRadius: CGFloat { cornerRadius }
     static var pillRadius: CGFloat { cornerRadius }
-    static var heroRadius: CGFloat { cornerRadius }
+    static var heroRadius: CGFloat { IOSNative.heroRadius }
     static let cornerStyle: RoundedCornerStyle = .continuous
     static var borderWidth: CGFloat {
         return 0.5
@@ -409,7 +372,7 @@ enum PaladalaTheme {
         // MARK: - 圓角（連續圓角）
 
         /// 卡片圓角 16pt
-        static let cardRadius: CGFloat = 16
+        static let cardRadius = PaladalaTheme.cardRadius
 
         /// Chip 圓角 999 = capsule
         static let chipRadius: CGFloat = 999

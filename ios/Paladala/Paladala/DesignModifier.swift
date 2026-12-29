@@ -1,5 +1,4 @@
 import SwiftUI
-import DesignSystem
 
 struct PaladalaGlassButtonStyle: ButtonStyle {
     let materialDesign: MaterialDesign
@@ -11,7 +10,7 @@ struct PaladalaGlassButtonStyle: ButtonStyle {
             .foregroundStyle(.primary)
             .padding(.horizontal, PaladalaTheme.Spacing.l)
             .padding(.vertical, PaladalaTheme.Spacing.m)
-            .paladalaGlassSurface(in: Capsule())
+            .paladalaGlassSurface(in: Capsule(), interactive: true)
             .opacity(configuration.isPressed ? 0.75 : 1)
             .animation(
                 reduceMotion ? nil : .easeOut(duration: 0.08),
@@ -37,7 +36,7 @@ struct PaladalaPressBounceButtonStyle: ButtonStyle {
         // hard-edge x/y offset, which read as a print artifact
         // rather than a touch response.
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)
             .animation(
                 reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.75),
@@ -46,120 +45,64 @@ struct PaladalaPressBounceButtonStyle: ButtonStyle {
     }
 }
 
-/// Responsive press feedback for the player action bar.
-///
-/// Each chip in the player control panel uses this style so the
-/// press feedback is consistent across subtitle / danmaku /
-/// quality / download / coin.  Three layers, all driven by
-/// `configuration.isPressed`:
-///
-/// 1. A scale dip to 0.93 with a snappy spring (response 0.18)
-///    so the button feels alive on touch-down.
-/// 2. A subtle highlight that lifts the foreground opacity to
-///    1.0 (1.0 → 1.0 is a no-op but acts as the explicit
-///    "touched" marker when the chip is normally dimmed because
-///    it is disabled or pending).
-/// 3. A glow halo around the chip that pulses on press — the
-///    radial gradient lives behind the label, animates from
-///    0 → 0.45 opacity on press, and uses an asymmetric easing
-///    so the press builds tension and the release releases it.
-///
-/// Use `.buttonStyle(PaladalaActionPillStyle())` from any control
-/// that lives inside the player's control panel.
-struct PaladalaActionPillStyle: ButtonStyle {
-    var accent: Color = PaladalaTheme.biliPink
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(configuration.isPressed ? accent : Color.clear)
-            .offset(
-                x: configuration.isPressed ? 2 : 0,
-                y: configuration.isPressed ? 2 : 0
-            )
-            .animation(
-                reduceMotion ? nil : .easeOut(duration: 0.08),
-                value: configuration.isPressed
-            )
-    }
-}
-/// App-wide hard-edged toggle. Applying this at `RootView` keeps settings,
-/// onboarding, SponsorBlock, and diagnostics in one shape language while
-/// preserving SwiftUI's Toggle semantics and Dynamic Type label layout.
-struct PaladalaStreetToggleStyle: ToggleStyle {
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        Button {
-            guard isEnabled else { return }
-            Haptics.selection()
-            configuration.isOn.toggle()
-        } label: {
-            HStack(spacing: PaladalaTheme.Spacing.m) {
-                configuration.label
-                    .foregroundStyle(PaladalaTheme.ink)
-                Spacer(minLength: PaladalaTheme.Spacing.s)
-                ZStack(alignment: configuration.isOn ? .trailing : .leading) {
-                    Rectangle()
-                        .fill(
-                            configuration.isOn
-                                ? PaladalaTheme.biliPink
-                                : PaladalaTheme.coolGray
-                        )
-                    Rectangle()
-                        .fill(PaladalaTheme.ink)
-                        .frame(width: 18, height: 18)
-                        .padding(4)
-                }
-                .frame(width: 48, height: 28)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
-                .animation(
-                    reduceMotion ? nil : .easeOut(duration: 0.1),
-                    value: configuration.isOn
-                )
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .opacity(isEnabled ? 1 : 0.45)
-        .accessibilityValue(configuration.isOn ? "開啟" : "關閉")
-    }
+extension EnvironmentValues {
+    @Entry var paladalaGlassStyle: GlassStyle = .liquid
+    @Entry fileprivate var insidePaladalaCard = false
 }
 
-private struct PaladalaInteractiveGlassModifier<S: InsettableShape>: ViewModifier {
-    let design: MaterialDesign
+/// Read the scene's preference as a SwiftUI dependency, including for
+/// already-mounted tabs. Never replace an interactive view when it changes.
+private struct PaladalaGlassSurface<S: InsettableShape>: ViewModifier {
+    @Environment(\.paladalaGlassStyle) private var style
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let shape: S
     let tint: Color?
+    let interactive: Bool
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        fallback(content)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            // Switching materials must not replace a slider or toggle in use.
+            let liquid = style == .liquid && !reduceTransparency
+            content
+                .background {
+                    if !liquid { fallback }
+                }
+                .glassEffect(liquid ? .regular.tint(tint).interactive(interactive) : .identity, in: shape)
+        } else {
+            content.background { fallback }
+        }
+        #else
+        content.background { fallback }
+        #endif
     }
 
-    private func fallback(_ content: Content) -> some View {
-        content
-            .background(tint ?? PaladalaTheme.paper, in: shape)
-            .overlay(
-                shape.strokeBorder(
-                    PaladalaTheme.ink,
-                    lineWidth: PaladalaTheme.borderWidth
-                )
-            )
-            .background {
-                shape
-                    .fill(PaladalaTheme.ink)
-                    .offset(
-                        x: PaladalaTheme.hardShadowOffset,
-                        y: PaladalaTheme.hardShadowOffset
-                    )
-            }
+    @ViewBuilder
+    private var fallback: some View {
+        if reduceTransparency || style == .clear {
+            shape.fill(tint ?? PaladalaTheme.cardBackground)
+        } else {
+            shape.fill(style.material ?? .regularMaterial)
+                .overlay { shape.fill(tint ?? .clear) }
+        }
+    }
+}
+
+/// An attached video inside a post shares the outer surface. Stacking
+/// two refractive layers would blur the post and add a second render pass.
+private struct PaladalaCard: ViewModifier {
+    @Environment(\.insidePaladalaCard) private var nested
+    let shape: RoundedRectangle
+    let tint: Color?
+
+    func body(content: Content) -> some View {
+        if nested {
+            content.background(tint ?? .clear, in: shape)
+        } else {
+            content
+                .environment(\.insidePaladalaCard, true)
+                .paladalaGlassSurface(in: shape, tint: tint)
+        }
     }
 }
 
@@ -169,7 +112,46 @@ struct PaladalaGlassContainer<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content }
+        } else {
+            content
+        }
+        #else
         content
+        #endif
+    }
+}
+
+private struct PaladalaButton: ViewModifier {
+    @Environment(\.paladalaGlassStyle) private var style
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let prominent: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), style == .liquid, !reduceTransparency {
+            if prominent {
+                content.buttonStyle(.glassProminent)
+            } else {
+                content.buttonStyle(.glass)
+            }
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallback(_ content: Content) -> some View {
+        if prominent {
+            content.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        } else {
+            content.buttonStyle(PaladalaGlassButtonStyle(materialDesign: .liquidGlass))
+        }
     }
 }
 
@@ -221,61 +203,36 @@ struct PaladalaBackdrop: View, Equatable {
 
     var body: some View {
         PaladalaTheme.canvas
-        .ignoresSafeArea()
-        .accessibilityHidden(true)
+            .overlay {
+                LinearGradient(
+                    colors: [.blue.opacity(0.13), .indigo.opacity(0.06), .clear],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+            }
+            .ignoresSafeArea()
+            .accessibilityHidden(true)
     }
 }
 
 extension View {
-    /// The single surface treatment for the whole app, driven by
-    /// the 玻璃風格 setting's 5-level ladder: `clear` → system
-    /// fill, `ultraThin`/`frosted`/`thick` → the matching system
-    /// material, `liquid` → `.glassEffect` on iOS 26+ (falls
-    /// back to `.regularMaterial` below).
-    @ViewBuilder
     func paladalaGlassSurface<S: InsettableShape>(
         in shape: S,
-        tint: Color? = nil
+        tint: Color? = nil,
+        interactive: Bool = false
     ) -> some View {
-        let style = PaladalaTheme.glassStyle
-        if style == .liquid {
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                self.glassEffect(
-                    tint.map { Glass.regular.tint($0) } ?? .regular,
-                    in: shape
-                )
-            } else {
-                self.background(.regularMaterial, in: shape)
-            }
-            #else
-            self.background(.regularMaterial, in: shape)
-            #endif
-        } else if let material = style.material {
-            self.background(material, in: shape)
-        } else {
-            self.background(
-                tint ?? Color(uiColor: .secondarySystemFill),
-                in: shape
-            )
+        modifier(PaladalaGlassSurface(shape: shape, tint: tint, interactive: interactive))
+    }
+
+    func paladalaGlassGroup() -> some View {
+        PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: PaladalaTheme.Spacing.xs) {
+            self
         }
     }
 
-    /// Card surface — the standard "panel" applied to feeds, video
-    /// cards, profile rows, and AI summary cards (15+ call sites).
-    /// Variant-aware:
-    /// - `.streetRedesign` → sharp Rectangle, 1.5pt ink border, 4pt
-    ///   hard shadow.
-    /// - `.iosNative` → continuous `RoundedRectangle(16, .continuous)`,
-    ///   no border, no hard shadow.  Fill is overridden to
-    ///   `secondarySystemGroupedBackground` so the card pops on the
-    ///   page's `systemGroupedBackground` (Apple's standard card
-    ///   convention).  All 15 current call sites pass the default
-    ///   tint, so the override is safe.
-    /// - `.classic` → shape follows theme cornerRadius; border /
-    ///   shadow still variant-driven (effectively a no-op for the
-    ///   hard shadow since classic has `hardShadowOffset == 0`).
-    @ViewBuilder
+    func paladalaButton(prominent: Bool = false) -> some View {
+        modifier(PaladalaButton(prominent: prominent))
+    }
+
     func paladalaCardSurface(
         _ design: MaterialDesign,
         cornerRadius: CGFloat = PaladalaTheme.cardRadius,
@@ -283,83 +240,42 @@ extension View {
         stroke: Color? = nil,
         strokeWidth: CGFloat = 0.5
     ) -> some View {
-        let shape = RoundedRectangle(
-            cornerRadius: PaladalaTheme.cornerRadius,
-            style: .continuous
-        )
-        self.paladalaGlassSurface(in: shape, tint: tint)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: PaladalaTheme.cornerStyle)
+        return self
+            .modifier(PaladalaCard(shape: shape, tint: tint))
+            .overlay {
+                if let stroke {
+                    shape.strokeBorder(stroke, lineWidth: strokeWidth)
+                }
+            }
     }
 
-    @ViewBuilder
-    func paladalaPillSurface(
-        _ design: MaterialDesign
-    ) -> some View {
-        self.paladalaGlassSurface(in: Capsule())
+    /// Keep root titles beside toolbar actions on every tab.
+    func paladalaTabTitle(_ tab: MainTab) -> some View {
+        navigationTitle(tab.title)
+            .toolbarTitleDisplayMode(.inlineLarge)
     }
 
-    /// Force the navigation bar to a Street-style opaque `paper`
-    /// background.  iOS Native is a no-op so the system draws its
-    /// own default (transparent over content, blur over scroll).
-    /// Used by `HomeToolbarGlassModifier` /
-    /// `LiveToolbarGlassModifier` / `VideoToolbarGlassModifier` /
-    /// `DynamicFeedToolbarGlassModifier` (5 call sites).
+    // Native bars automatically adapt to the running iOS version.
     @ViewBuilder
     func paladalaNavBarGlass(_ design: MaterialDesign = .liquidGlass) -> some View {
         self
     }
 
-    /// Force the tab bar to a Street-style opaque `paper`
-    /// background.  iOS Native is a no-op (system default tab bar
-    /// uses the iOS-tinted blur that auto-promotes to Liquid Glass
-    /// on iOS 26+).
     @ViewBuilder
     func paladalaToolbarGlass(_ design: MaterialDesign = .liquidGlass) -> some View {
         self
     }
 
-    /// List chrome — applies the variant-correct list style +
-    /// background.  Use on the `List` (or its parent) so the rest
-    /// of the app code only has to call one modifier:
-    /// - `.streetRedesign` → `.listStyle(.plain)` on the Street
-    ///   `canvas` background.  Rows are responsible for their own
-    ///   card chrome (via `paladalaStreetPanel`).
-    /// - `.iosNative` → `.listStyle(.insetGrouped)` on
-    ///   `systemGroupedBackground`.  The system draws the rounded
-    ///   section cards and hairline separators, so rows must
-    ///   *not* apply their own `paladalaStreetPanel`.
-    @ViewBuilder
     func paladalaListChrome() -> some View {
         self
             .scrollContentBackground(.hidden)
             .listStyle(.insetGrouped)
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(PaladalaTheme.canvas)
     }
 
-    /// Per-row chrome — applies the variant-correct row
-    /// background + separator visibility.  Use on each row
-    /// inside the `List` (after the row content is built).
-    /// - `.streetRedesign` → transparent row background, hidden
-    ///   separator.  Rows paint their own borders via
-    ///   `paladalaStreetPanel`.
-    /// - `.iosNative` → no-op.  The system section card and hairline
-    ///   separators are visible by default in `.insetGrouped` and
-    ///   trying to hide them would defeat the HIG card look.
-    @ViewBuilder
-    func paladalaListRowChrome() -> some View {
-        self
-    }
+    func paladalaListRowChrome() -> some View { self }
 
-    /// Toggle style that matches the active design variant.
-    /// - Street → `PaladalaStreetToggleStyle` (硬邊開關).
-    /// - iOS Native → `.switch` (system HIG rounded control).
-    ///
-    /// We can't return `any ToggleStyle` from a helper because
-    /// SwiftUI's `.toggleStyle(_:)` modifier takes a generic
-    /// `ToggleStyle` parameter — existential types aren't
-    /// substitutable there.  Inlining the `if/else` inside a
-    /// `@ViewBuilder` extension lets each branch return the
-    /// concrete style type that SwiftUI is happy with.
-    @ViewBuilder
     func paladalaToggleStyle() -> some View {
         self.toggleStyle(.switch)
     }
@@ -394,90 +310,9 @@ extension View {
             .padding(.vertical, 7)
             .paladalaGlassSurface(
                 in: Capsule(),
-                tint: isSelected ? Color.accentColor.opacity(0.85) : nil
+                tint: isSelected ? Color.accentColor : nil,
+                interactive: true
             )
-    }
-
-    /// Picker-style chip. Tap to set `selection` to `value`. Renders
-    /// pink when the value matches, neutral otherwise. Used by the
-    /// first-run welcome preferences card for `themeMode` /
-    /// `materialDesign` style pickers; also reusable in the settings
-    /// screen for the same kind of grouped choices.
-    @ViewBuilder
-    func paladalaPickerChip<Value: Hashable>(
-        selection: Binding<Value>,
-        value: Value,
-        design: MaterialDesign,
-        title: String,
-        symbol: String
-    ) -> some View {
-        let isSelected = selection.wrappedValue == value
-        Button {
-            Haptics.selection()
-            selection.wrappedValue = value
-        } label: {
-            PaladalaChip(title: title, symbol: symbol, isSelected: isSelected)
-        }
-        .buttonStyle(.plain)
-        .paladalaSelectionChip(isSelected: isSelected, design: design)
-    }
-
-    /// Toggle-style chip. Tap to flip `isOn`. Renders pink when on,
-    /// neutral when off. Used by the welcome preferences card for
-    /// the on/off feature flags (danmaku, background audio, iCloud).
-    /// `disabled` dims + ignores taps — the iCloud chip is disabled
-    /// when the user has no iCloud account signed in.
-    @ViewBuilder
-    func paladalaToggleChip(
-        isOn: Binding<Bool>,
-        design: MaterialDesign,
-        title: String,
-        symbol: String,
-        disabled: Bool = false
-    ) -> some View {
-        Button {
-            Haptics.selection()
-            isOn.wrappedValue.toggle()
-        } label: {
-            PaladalaChip(title: title, symbol: symbol, isSelected: isOn.wrappedValue)
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.5 : 1)
-        .paladalaSelectionChip(isSelected: isOn.wrappedValue, design: design)
-    }
-
-    @ViewBuilder
-    func paladalaGlassEffect(
-        cornerRadius: CGFloat = PaladalaTheme.cardRadius,
-        tint: Color = PaladalaTheme.biliPink.opacity(0.06)
-    ) -> some View {
-        self.paladalaGlassFallback(cornerRadius: cornerRadius, tint: tint)
-    }
-
-    @ViewBuilder
-    fileprivate func paladalaGlassFallback(
-        cornerRadius: CGFloat,
-        tint: Color
-    ) -> some View {
-        let shape = Rectangle()
-
-        self
-            .background(PaladalaTheme.paper, in: shape)
-            .overlay {
-                shape.strokeBorder(
-                    PaladalaTheme.ink,
-                    lineWidth: PaladalaTheme.borderWidth
-                )
-            }
-            .background {
-                shape
-                    .fill(PaladalaTheme.ink)
-                    .offset(
-                        x: PaladalaTheme.hardShadowOffset,
-                        y: PaladalaTheme.hardShadowOffset
-                    )
-            }
     }
 
     func paladalaBackdrop() -> some View {
@@ -486,51 +321,18 @@ extension View {
         }
     }
 
-    /// Opaque paper presentation background for sheets. Apply to the sheet
-    /// content so system presentation chrome cannot reintroduce blur.
     @ViewBuilder
     func paladalaSheetGlass() -> some View {
-        self
-            .presentationBackground(.regularMaterial)
-            .presentationCornerRadius(24)
+        // Keep the native sheet appearance and corner geometry on iOS 26.
+        if #available(iOS 26.0, *) {
+            self
+        } else {
+            self.presentationBackground(.regularMaterial)
+        }
     }
 
-    /// Street Minimal uses a static skeleton. Besides matching the dry,
-    /// print-like direction, this removes one infinite animation and one
-    /// GeometryReader/mask stack per visible placeholder cell.
-    @ViewBuilder
     func paladalaShimmer(active: Bool = true) -> some View {
         self.opacity(active ? 0.72 : 1)
-    }
-
-    /// Card-style panel surface.  Variant-aware:
-    /// - `.streetRedesign` → sharp `RoundedRectangle(0, .continuous)`
-    ///   (= a Rectangle), 1.5pt ink border, 4pt hard shadow.
-    /// - `.iosNative` → continuous `RoundedRectangle(16, .continuous)`,
-    ///   no border, no hard shadow.  Apple-system cards rely on
-    ///   `secondarySystemGroupedBackground` vs the page's
-    ///   `systemGroupedBackground` for definition, not a stroke.
-    /// - `.classic` → soft glass; the corner radius follows the theme
-    ///   token so a future `cornerStyle` change updates both at once.
-    ///
-    /// The `fill` argument is the caller's per-screen surface tone.
-    /// For iOS Native we override it to
-    /// `secondarySystemGroupedBackground` (Apple's card-on-grouped-page
-    /// convention) so the rounded shape actually pops against the page
-    /// — `paper` (= `systemGroupedBackground` for iOS Native) would
-    /// make the card invisible.  All 9 current call sites pass
-    /// `paper`; if a future caller wants a custom iOS Native fill,
-    /// they can fork this modifier.
-    @ViewBuilder
-    func paladalaStreetPanel(
-        fill: Color = PaladalaTheme.paper,
-        elevated: Bool = true
-    ) -> some View {
-        let shape = RoundedRectangle(
-            cornerRadius: PaladalaTheme.cornerRadius,
-            style: .continuous
-        )
-        return self.paladalaGlassSurface(in: shape, tint: fill == PaladalaTheme.paper ? nil : fill)
     }
 
     @ViewBuilder
@@ -541,41 +343,120 @@ extension View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Street-style "action pill" press feedback (2pt offset + accent
-    /// fill on press).  For iOS Native this is a no-op — the system
-    /// default tap feedback (a subtle dim on press) is the HIG
-    /// convention, and the Street offset looks broken on a rounded
-    /// button.
-    ///
-    /// Apply from any `Toggle` / `Button` / `Menu` that lives inside
-    /// the player's control panel (or any other Street-styled action
-    /// row) and the variant switch handles itself.
-    @ViewBuilder
     func paladalaActionPill(accent: Color = PaladalaTheme.biliPink) -> some View {
         self
     }
 }
 
-/// Internal label view used by `paladalaPickerChip` and
-/// `paladalaToggleChip`. Centralising the visual treatment here
-/// means both chip variants share the same SF Symbol + title
-/// rhythm without duplication.
-private struct PaladalaChip: View {
-    let title: String
-    let symbol: String
-    let isSelected: Bool
+/// Settings and onboarding use the same discrete levels and persistence.
+struct GlassStylePicker: View {
+    var showsPreview = false
+    @AppStorage(GlassStyle.storageKey) private var style: GlassStyle = .liquid
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    // Keep dragging local so updating every mounted card cannot interrupt
+    // the gesture. Accessibility adjustments can arrive without a drag.
+    @State private var draft: GlassStyle?
+    private var displayedStyle: GlassStyle { draft ?? style }
+
+    private func select(_ newValue: GlassStyle) {
+        guard style != newValue else { return }
+        style = newValue
+        ICloudSync.shared.mirror(key: GlassStyle.storageKey, value: newValue.rawValue)
+    }
+
+    private var level: Binding<Double> {
+        Binding(
+            get: { Double(displayedStyle.level) },
+            set: { value in
+                let selection = GlassStyle(level: Int(value.rounded()))
+                guard displayedStyle != selection else { return }
+                Haptics.selection()
+                if draft == nil {
+                    select(selection)
+                } else {
+                    draft = selection
+                }
+            }
+        )
+    }
+
+    private func editingChanged(_ editing: Bool) {
+        if editing {
+            draft = style
+        } else if let draft {
+            select(draft)
+            self.draft = nil
+        }
+    }
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.footnote.weight(.semibold))
-            Text(title)
-                .font(.footnote.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+            HStack {
+                Text("玻璃強度")
+                Spacer()
+                Menu {
+                    Picker("玻璃強度", selection: Binding(get: { style }, set: { select($0) })) {
+                        ForEach(GlassStyle.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(displayedStyle.title)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2.bold())
+                    }
+                }
+                .accessibilityIdentifier("glassStyle.menu")
+            }
+            if showsPreview {
+                preview.environment(\.paladalaGlassStyle, displayedStyle)
+            }
+            Slider(value: level, in: 0...Double(GlassStyle.allCases.count - 1),
+                   step: 1, onEditingChanged: { editingChanged($0) })
+                .accessibilityLabel("玻璃強度")
+                .accessibilityValue(displayedStyle.title)
+                .accessibilityIdentifier("glassStyle.slider")
+            HStack {
+                Text(GlassStyle.clear.title)
+                Spacer()
+                Text(GlassStyle.liquid.title)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+
+            if reduceTransparency && displayedStyle != .clear {
+                Text("已開啟「降低透明度」，目前使用不透明背景。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if !GlassStyle.liquidAvailable && displayedStyle == .liquid {
+                Text("液態玻璃需要 iOS 26，目前使用毛玻璃。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .foregroundStyle(isSelected ? Color.white : Color.primary)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.horizontal, 8)
+    }
+
+    // A contrasting background makes material thickness visible even when
+    // the surrounding Settings list has a flat, opaque system background.
+    private var preview: some View {
+        ZStack {
+            LinearGradient(colors: [.cyan, .blue, .indigo, .purple],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Ellipse()
+                .stroke(.white.opacity(0.65), lineWidth: 1.5)
+                .frame(width: 210, height: 54)
+                .rotationEffect(.degrees(-16))
+            Text("paladala")
+                .font(.system(.title3, design: .rounded, weight: .bold))
+                .padding(.horizontal, 28)
+                .padding(.vertical, 10)
+                .paladalaGlassSurface(in: Capsule())
+        }
+        .frame(minHeight: 86)
+        .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: .continuous))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

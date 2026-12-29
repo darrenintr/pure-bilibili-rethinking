@@ -8,7 +8,13 @@ struct DynamicFeedView: View {
     let heroNamespace: Namespace.ID?
     @EnvironmentObject private var router: AppRouter
     @StateObject private var model = DynamicFeedViewModel()
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
+
+    private static let cardInsets = EdgeInsets(
+        top: PaladalaTheme.Spacing.s,
+        leading: PaladalaTheme.Spacing.content,
+        bottom: PaladalaTheme.Spacing.s,
+        trailing: PaladalaTheme.Spacing.content
+    )
 
     init(repository: PaladalaRepository, heroNamespace: Namespace.ID? = nil) {
         self.repository = repository
@@ -18,52 +24,49 @@ struct DynamicFeedView: View {
     var body: some View {
         List {
             if model.isLoading && model.posts.isEmpty {
-                // Skeleton list rows on the *first* load only.
                 ForEach(0..<5, id: \.self) { _ in
                     DynamicFeedSkeletonRow()
+                        .listRowInsets(Self.cardInsets)
+                        .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
             } else if let error = model.errorMessage {
                 ErrorBanner(message: error)
+                    .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             } else if model.posts.isEmpty {
-                ContentUnavailableView(
-                    "暫無動態",
-                    systemImage: "rectangle.stack.badge.minus",
-                    description: Text("關注 UP 主後，他們的影片、專欄、番劇和開播提醒會出現在這裡。")
-                )
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-                .listRowSeparator(.hidden)
-                .overlay(alignment: .bottom) {
+                ContentUnavailableView {
+                    Label("暫無動態", systemImage: "rectangle.stack.badge.minus")
+                } description: {
+                    Text("關注 UP 主後，他們的影片、專欄、番劇和開播提醒會出現在這裡。")
+                } actions: {
                     Button {
                         Haptics.tap()
                         Task { await model.load(repository: repository) }
                     } label: {
                         Label("重試", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(PaladalaGlassButtonStyle(materialDesign: materialDesign))
-                    .padding(.bottom, 24)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, PaladalaTheme.Spacing.section)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             } else {
-                ForEach(Array(model.posts.enumerated()), id: \.element.id) { index, post in
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
+                ForEach(model.posts) { post in
+                    VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m) {
+                        HStack(spacing: PaladalaTheme.Spacing.s) {
                             avatar(post)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(post.author)
                                     .font(PaladalaTheme.FontRole.cardTitle)
-                                    .foregroundStyle(PaladalaTheme.ink)
-                                    .textCase(.uppercase)
                                 Text(post.timeLabel)
                                     .font(PaladalaTheme.FontRole.labelMono)
-                                    .foregroundStyle(PaladalaTheme.mutedInk)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         if !post.text.isEmpty {
                             Text(post.text)
                                 .font(PaladalaTheme.FontRole.bodySmall)
-                                .foregroundStyle(PaladalaTheme.ink)
                         }
                         if let video = post.attachedVideo {
                             VideoCard(
@@ -75,20 +78,14 @@ struct DynamicFeedView: View {
                             .frame(maxWidth: 360)
                         }
                     }
-                    .padding(PaladalaTheme.Spacing.l)
-                    .paladalaCardSurface(materialDesign)
-                    .listRowInsets(
-                        EdgeInsets(
-                            top: PaladalaTheme.Spacing.m,
-                            leading: PaladalaTheme.Spacing.l,
-                            bottom: PaladalaTheme.Spacing.m,
-                            trailing: PaladalaTheme.Spacing.l
-                        )
-                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(PaladalaTheme.Spacing.content)
+                    .paladalaCardSurface(.liquidGlass)
+                    .listRowInsets(Self.cardInsets)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                     .onAppear {
-                        if index >= max(0, model.posts.count - 5) {
+                        if model.posts.isNearEnd(post, within: 5) {
                             Task { await model.loadMore(repository: repository) }
                         }
                     }
@@ -99,14 +96,15 @@ struct DynamicFeedView: View {
                         ProgressView()
                         Spacer()
                     }
+                    .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 }
             }
         }
+        .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Color.clear)
-        .navigationTitle("動態")
-        .navigationBarTitleDisplayMode(.large)
+        .paladalaBackdrop()
+        .paladalaTabTitle(.dynamic)
         .task { await model.load(repository: repository) }
         .refreshable {
             Haptics.medium()
@@ -120,10 +118,9 @@ struct DynamicFeedView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .accessibilityLabel("Refresh")
+                .accessibilityLabel("重新整理動態")
             }
         }
-        .modifier(DynamicToolbarGlassModifier(materialDesign: materialDesign))
     }
 
     @ViewBuilder
@@ -131,30 +128,18 @@ struct DynamicFeedView: View {
         if let url = post.authorAvatarURL {
             ResilientImage(url: url, maximumPixelSize: 160)
                 .frame(width: 42, height: 42)
-                .clipShape(Rectangle())
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .clipShape(Circle())
+                .accessibilityHidden(true)
         } else {
-            Rectangle()
-                .fill(PaladalaTheme.biliPink)
+            Circle()
+                .fill(Color.accentColor.opacity(0.14))
                 .frame(width: 42, height: 42)
                 .overlay(
                     Text(String(post.author.prefix(1)))
                         .font(PaladalaTheme.FontRole.cardTitle)
-                        .foregroundStyle(PaladalaTheme.ink)
+                        .foregroundStyle(Color.accentColor)
                 )
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .accessibilityHidden(true)
         }
     }
 }
@@ -162,34 +147,22 @@ struct DynamicFeedView: View {
 /// Single-row skeleton for the dynamic feed. Avatar + 2 text bars.
 private struct DynamicFeedSkeletonRow: View {
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Rectangle()
-                .fill(PaladalaTheme.coolGray)
+        HStack(alignment: .top, spacing: PaladalaTheme.Spacing.s) {
+            Circle()
+                .fill(PaladalaTheme.SemanticColor.surface)
                 .frame(width: 42, height: 42)
-            VStack(alignment: .leading, spacing: 8) {
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(width: 120, height: 12)
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(maxWidth: .infinity)
                     .frame(height: 12)
             }
         }
-        .padding(PaladalaTheme.Spacing.l)
-        .paladalaStreetPanel(fill: PaladalaTheme.paper)
-    }
-}
-
-/// Applies Liquid Glass background to the dynamic feed toolbar.
-private struct DynamicToolbarGlassModifier: ViewModifier {
-    let materialDesign: MaterialDesign
-
-    func body(content: Content) -> some View {
-        if materialDesign == .liquidGlass {
-            content.paladalaNavBarGlass(.liquidGlass)
-        } else {
-            content
-        }
+        .padding(PaladalaTheme.Spacing.content)
+        .paladalaCardSurface(.liquidGlass)
+        .accessibilityHidden(true)
     }
 }

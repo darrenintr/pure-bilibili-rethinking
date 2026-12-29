@@ -47,6 +47,26 @@ final class PlaybackPrefetchManagerTests: XCTestCase {
         XCTAssertNotEqual(lo, hi)
     }
 
+    func testCodecIdentitySurvivesMetadataAndSeparatesSameQualityTracks() throws {
+        let fixture = RangeFixtureServer.playback(
+            url: URL(string: "https://example.invalid/track.m4s?signature=ignored")!,
+            audioURL: URL(string: "https://example.invalid/audio.m4s")!
+        )
+        let dash = try XCTUnwrap(fixture.dash)
+        let codecs = try XCTUnwrap(PlaybackPrefetchManager.codecKey(for: dash))
+        XCTAssertEqual(codecs, "avc1.4d400a_mp4a.40.2")
+        XCTAssertNotEqual(codecs, PlaybackPrefetchManager.codecKey(for: .init(video: dash.video, audio: nil)))
+        var entry = makeEntry()
+        let legacy = entry.cacheKey
+        entry.codecs = codecs
+        let restored = try JSONDecoder().decode(PrefetchEntry.self, from: JSONEncoder().encode(entry))
+        XCTAssertEqual(restored.cacheKey, entry.cacheKey)
+        XCTAssertNotEqual(restored.cacheKey, legacy)
+        XCTAssertNotEqual(restored.cacheKey, PlaybackPrefetchManager.cacheKey(
+            bvid: entry.bvid, qn: entry.qn, cid: entry.cid, codecs: "hvc1.1.6.l120.90_mp4a.40.2"
+        ))
+    }
+
     func test_primaryUpstreamURL_prefersBaseURLOverBackup() {
         let primary = URL(string: "https://primary.example/video.m4s")!
         let backup = URL(string: "https://backup.example/video.m4s")!

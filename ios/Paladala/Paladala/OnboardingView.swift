@@ -1,862 +1,198 @@
-import Foundation
 import SwiftUI
 
 struct OnboardingView: View {
-    @AppStorage("paladala.didOnboard") private var didOnboard = false
-    @State private var currentPage = 0
-    @EnvironmentObject private var router: AppRouter
+    let onFinish: () -> Void
+    @State private var page: Page = .welcome
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-    private static let pages: [OnboardingPage] = [
-        OnboardingPage(title: "為 B 站而生", subtitle: "首頁 · 推薦 · 動態 · 直播，一個 App 走完", symbol: "play.rectangle.on.rectangle.fill", tint: PaladalaTheme.biliPink),
-        OnboardingPage(title: "順手就走的播放", subtitle: "用原生畫中畫，影片浮喺任何 App 上面繼續播", symbol: "pip.exit", tint: PaladalaTheme.biliPink),
-        OnboardingPage.preferences,
-        OnboardingPage(title: "登入後更強", subtitle: "同步歷史、收藏、追番和稍後再看", symbol: "person.crop.circle.badge.checkmark", tint: PaladalaTheme.biliPink),
-    ]
-
-    var body: some View {
-        // The two variants look completely different in the chrome
-        // (background, skip, dots, hero icon, CTA).  Forcing them
-        // through a single body would mean a lot of `if isNative`
-        // gates that obscure both paths.  The shared state lives in
-        // `currentPage`; each variant owns its own page content and
-        // page indicator.
-        if PaladalaTheme.usesNativeLayout {
-            OnboardingViewNative(
-                currentPage: $currentPage,
-                pages: Self.pages
-            )
-        } else {
-            bodyStreet
-        }
+    private enum Page: Int, CaseIterable {
+        case welcome, playback, preferences, account
     }
 
-    private var bodyStreet: some View {
-        ZStack(alignment: .topTrailing) {
-            OnboardingAnimatedBackground(page: currentPage)
-
-            TabView(selection: $currentPage) {
-                ForEach(Array(Self.pages.enumerated()), id: \.offset) { index, page in
-                    OnboardingPageView(
-                        page: page,
-                        showsLoginCTA: index == Self.pages.count - 1,
-                        isPreferencesPage: page.kind == .preferences,
-                        currentPageBinding: Binding(
-                            get: { currentPage },
-                            set: { currentPage = $0 }
-                        )
-                    )
-                    .tag(index)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .animation(
-                reduceMotion ? nil : .easeOut(duration: 0.2),
-                value: currentPage
-            )
-
-            VStack {
-                skipButton
-                    .padding(.trailing, 20)
-                    .padding(.top, 12)
-                Spacer()
-                pageDot
-                    .padding(.bottom, 32)
-            }
-        }
-    }
-
-    private var skipButton: some View {
-        Button {
-            didOnboard = true
-        } label: {
-            Text(currentPage == Self.pages.count - 1 ? "開始" : "跳過")
-                .font(PaladalaTheme.FontRole.labelMono)
-                .foregroundStyle(PaladalaTheme.ink)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(PaladalaTheme.paper)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
-                .background {
-                    Rectangle()
-                        .fill(PaladalaTheme.ink)
-                        .offset(
-                            x: PaladalaTheme.hardShadowOffset,
-                            y: PaladalaTheme.hardShadowOffset
-                        )
-                }
-        }
-        .buttonStyle(PaladalaPressBounceButtonStyle())
-        .transition(.move(edge: .trailing).combined(with: .opacity))
-    }
-
-    private var pageDot: some View {
-        HStack(spacing: 8) {
-            ForEach(0..<Self.pages.count, id: \.self) { i in
-                Rectangle()
-                    .fill(i == currentPage ? PaladalaTheme.biliPink : Color.primary.opacity(0.2))
-                    .frame(width: i == currentPage ? 24 : 8, height: 8)
-                    .overlay {
-                        Rectangle()
-                            .strokeBorder(PaladalaTheme.ink, lineWidth: 1)
-                    }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: currentPage)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(PaladalaTheme.paper)
-        .overlay {
-            Rectangle()
-                .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-        }
-    }
-}
-
-// MARK: - Animated background
-
-private struct OnboardingAnimatedBackground: View {
-    let page: Int
-
-    var body: some View {
-        ZStack {
-            PaladalaTheme.canvas.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                HStack {
-                    Text("PALADALA // START")
-                    Spacer()
-                    Text(String(format: "%02d", page + 1))
-                }
-                .font(PaladalaTheme.FontRole.labelMono)
-                .foregroundStyle(PaladalaTheme.paper)
-                .padding(.horizontal, PaladalaTheme.Spacing.l)
-                .frame(height: 34)
-                .background(PaladalaTheme.ink)
-
-                Spacer()
-
-                HStack(spacing: 8) {
-                    Rectangle()
-                        .fill(PaladalaTheme.biliPink)
-                        .frame(maxWidth: .infinity)
-                    Rectangle()
-                        .fill(PaladalaTheme.ink)
-                        .frame(width: 52)
-                }
-                .frame(height: 8)
-                .padding(.horizontal, PaladalaTheme.Spacing.l)
-                .padding(.bottom, PaladalaTheme.Spacing.l)
-            }
-        }
-    }
-}
-
-// MARK: - Page model
-
-private struct OnboardingPage: Identifiable {
-    enum Kind { case marketing, preferences }
-    let id = UUID()
-    let kind: Kind
-    let title: String
-    let subtitle: String
-    let symbol: String
-    let tint: Color
-
-    init(kind: Kind = .marketing, title: String, subtitle: String, symbol: String, tint: Color) {
-        self.kind = kind; self.title = title; self.subtitle = subtitle; self.symbol = symbol; self.tint = tint
-    }
-
-    static let preferences = OnboardingPage(kind: .preferences, title: "定製你的體驗", subtitle: "挑你想用的功能，其餘保持預設", symbol: "slider.horizontal.3", tint: PaladalaTheme.biliPink)
-}
-
-// MARK: - Page view
-
-private struct OnboardingPageView: View {
-    let page: OnboardingPage
-    let showsLoginCTA: Bool
-    let isPreferencesPage: Bool
-    let currentPageBinding: Binding<Int>
-    @EnvironmentObject private var router: AppRouter
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var appear = false
-
-    var body: some View {
-        if isPreferencesPage {
-            OnboardingPreferencesPage(currentPage: currentPageBinding)
-                .onAppear { appear = true }
-        } else {
-            marketingBody
-                .onAppear {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
-                        appear = true
-                    }
-                }
-                .onDisappear { appear = false }
-        }
-    }
-
-    private var marketingBody: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Spacer(minLength: 60)
-
-            Image(systemName: page.symbol)
-                .font(.system(size: 54, weight: .black))
-                .foregroundStyle(PaladalaTheme.ink)
-                .frame(width: 124, height: 124)
-                .background(PaladalaTheme.biliPink)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
-                .background {
-                    Rectangle()
-                        .fill(PaladalaTheme.ink)
-                        .offset(
-                            x: PaladalaTheme.hardShadowOffset,
-                            y: PaladalaTheme.hardShadowOffset
-                        )
-                }
-                .scaleEffect(appear || reduceMotion ? 1 : 0.86)
-                .opacity(appear ? 1 : 0)
-                .animation(
-                    reduceMotion ? nil : .easeOut(duration: 0.25).delay(0.1),
-                    value: appear
-                )
-
-            VStack(alignment: .leading, spacing: 12) {
-                Text(page.title)
-                    .font(PaladalaTheme.FontRole.displayLarge)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .textCase(.uppercase)
-                    .multilineTextAlignment(.leading)
-                    .opacity(appear ? 1 : 0)
-                    .offset(y: appear ? 0 : 20)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.24).delay(0.12), value: appear)
-
-                Text(page.subtitle)
-                    .font(PaladalaTheme.FontRole.body)
-                    .foregroundStyle(PaladalaTheme.mutedInk)
-                    .multilineTextAlignment(.leading)
-                    .opacity(appear ? 1 : 0)
-                    .offset(y: appear ? 0 : 16)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.24).delay(0.18), value: appear)
-            }
-            .padding(.top, 28)
-
-            if showsLoginCTA {
-                Button {
-                    Haptics.tap()
-                    router.openLogin()
-                } label: {
-                    Text("立即登入")
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .foregroundStyle(PaladalaTheme.ink)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 50)
-                        .background(PaladalaTheme.biliPink)
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(
-                                    PaladalaTheme.ink,
-                                    lineWidth: PaladalaTheme.borderWidth
-                                )
-                        }
-                        .background {
-                            Rectangle()
-                                .fill(PaladalaTheme.ink)
-                                .offset(
-                                    x: PaladalaTheme.hardShadowOffset,
-                                    y: PaladalaTheme.hardShadowOffset
-                                )
-                        }
-                }
-                .buttonStyle(PaladalaPressBounceButtonStyle())
-                .padding(.top, 24)
-                .opacity(appear ? 1 : 0)
-                .offset(y: appear ? 0 : 20)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.24).delay(0.24), value: appear)
-            }
-
-            Spacer()
-        }
-        .padding(.horizontal, PaladalaTheme.Spacing.xxxl)
-    }
-}
-
-// MARK: - Preferences
-
-private struct OnboardingPreferencesPage: View {
-    @Binding var currentPage: Int
-    @AppStorage("paladala.themeMode") private var themeMode = ThemeMode.system
-    @AppStorage("paladala.danmakuEnabled") private var danmakuEnabled = true
-    @AppStorage("paladala.backgroundAudio") private var backgroundAudio = false
-    @AppStorage("paladala.iCloudSync") private var iCloudSync = false
-    @AppStorage("paladala.didOnboard") private var didOnboard = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var appear = false
+    private var isCompact: Bool { verticalSizeClass == .compact }
 
     var body: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 40)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 36, weight: .black))
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .frame(width: 76, height: 76)
-                    .background(PaladalaTheme.biliPink)
-                    .overlay {
-                        Rectangle()
-                            .strokeBorder(
-                                PaladalaTheme.ink,
-                                lineWidth: PaladalaTheme.borderWidth
-                            )
+            header
+            TabView(selection: $page) {
+                ForEach(Page.allCases, id: \.self) { step in
+                    ScrollView(.vertical) {
+                        pageContent(step)
+                            .frame(maxWidth: 480)
+                            .padding(.horizontal, PaladalaTheme.Spacing.xl)
+                            .padding(.vertical, PaladalaTheme.Spacing.l)
+                            .frame(maxWidth: .infinity)
                     }
-                    .scaleEffect(appear || reduceMotion ? 1 : 0.86)
-                    .opacity(appear ? 1 : 0)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.22).delay(0.1), value: appear)
-
-                Text("定製你的體驗")
-                    .font(PaladalaTheme.FontRole.displayMedium)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .textCase(.uppercase)
-                    .opacity(appear ? 1 : 0)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.22).delay(0.14), value: appear)
-
-                Text("挑你想用的功能，其餘保持預設")
-                    .font(PaladalaTheme.FontRole.bodySmall)
-                    .foregroundStyle(PaladalaTheme.mutedInk)
-                    .multilineTextAlignment(.leading)
-                    .opacity(appear ? 1 : 0)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.22).delay(0.18), value: appear)
+                    .defaultScrollAnchor(.center, for: .alignment)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .tag(step)
+                }
             }
-            .padding(.top, 16)
-            .padding(.horizontal, PaladalaTheme.Spacing.xxxl)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            preferencesCard
-                .padding(.horizontal, 20)
-                .padding(.top, 24)
-                .opacity(appear ? 1 : 0)
-                .offset(y: appear ? 0 : 30)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.22).delay(0.2), value: appear)
-
-            Spacer()
-
-            ctaStack
-                .padding(.horizontal, 32)
-                .padding(.bottom, 28)
-                .opacity(appear ? 1 : 0)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.22).delay(0.24), value: appear)
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            footer
         }
-        .onAppear { appear = true }
-        .padding(.horizontal, 0)
+        .background { OnboardingBackdrop().ignoresSafeArea() }
+    }
+
+    private var header: some View {
+        HStack {
+            Text("paladala")
+                .font(.system(.title2, design: .rounded, weight: .bold))
+                .accessibilityLabel("Paladala")
+            Spacer()
+            if page != .account {
+                Button {
+                    Haptics.tap()
+                    onFinish()
+                } label: {
+                    Text(L10n.onboarding.ctaSkip).frame(minHeight: 30)
+                }
+                .paladalaButton()
+                .accessibilityIdentifier("onboarding.skip")
+            }
+        }
+        .frame(minHeight: 44)
+        .frame(maxWidth: 560)
+        .padding(.horizontal, PaladalaTheme.Spacing.xl)
+        .padding(.top, isCompact ? 0 : PaladalaTheme.Spacing.s)
     }
 
     @ViewBuilder
-    private var preferencesCard: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("主題", systemImage: themeIcon(themeMode))
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .foregroundStyle(PaladalaTheme.ink)
-                HStack(spacing: 8) {
-                    ForEach(ThemeMode.allCases) { mode in
-                        Button {
-                            Haptics.selection()
-                            themeMode = mode
-                        } label: {
-                            Text(mode.title)
-                                .font(PaladalaTheme.FontRole.labelMono)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .padding(.horizontal, 6)
+    private func pageContent(_ step: Page) -> some View {
+        switch step {
+        case .welcome:
+            feature(symbol: nil, title: L10n.onboarding.page1Title,
+                    detail: "瀏覽推薦影片、追蹤 UP 主動態，隨時加入直播。")
+        case .playback:
+            feature(symbol: "pip.exit", title: "切換 App，繼續看",
+                    detail: "開啟畫中畫，回覆訊息時也能在小視窗繼續播放。")
+        case .preferences:
+            OnboardingPreferences()
+        case .account:
+            feature(symbol: "person.crop.circle.badge.checkmark", title: "在不同裝置接著看",
+                    detail: "到「我的」登入 Bilibili，就能同步觀看記錄、收藏和稍後再看。")
+        }
+    }
+
+    private func feature(symbol: String?, title: String, detail: String) -> some View {
+        VStack(spacing: PaladalaTheme.Spacing.m) {
+            OnboardingArtwork(symbol: symbol)
+                .frame(maxWidth: isCompact ? 180 : 320)
+                .padding(.bottom, isCompact ? 0 : PaladalaTheme.Spacing.xl)
+            Text(title)
+                .font(.largeTitle.bold())
+                .accessibilityAddTraits(.isHeader)
+            Text(detail)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .lineSpacing(3)
+                .frame(maxWidth: 310)
+        }
+        .multilineTextAlignment(.center)
+    }
+
+    private var footer: some View {
+        VStack(spacing: isCompact ? 8 : 24) {
+            HStack(spacing: PaladalaTheme.Spacing.s) {
+                ForEach(Page.allCases, id: \.self) { step in
+                    Capsule()
+                        .fill(step == page ? Color.accentColor : Color.secondary.opacity(0.32))
+                        .frame(width: step == page ? 22 : 7, height: 7)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("第 \(page.rawValue + 1) 頁，共 \(Page.allCases.count) 頁")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: move(by: 1)
+                case .decrement: move(by: -1)
+                @unknown default: break
+                }
+            }
+
+            PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: 4) {
+                HStack(spacing: PaladalaTheme.Spacing.m) {
+                    if page != .welcome {
+                        Button { move(by: -1) } label: {
+                            Image(systemName: "chevron.backward")
+                                .font(.headline)
+                                .frame(width: 54, height: 54)
+                                .paladalaGlassSurface(in: Circle(), interactive: true)
                         }
                         .buttonStyle(.plain)
-                        .paladalaSelectionChip(
-                            isSelected: themeMode == mode,
-                            design: .liquidGlass
-                        )
+                        .accessibilityLabel("上一頁")
                     }
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Label("介面設計", systemImage: "square.grid.3x3.square")
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .foregroundStyle(PaladalaTheme.ink)
-                HStack {
-                    Text("STREET MINIMAL")
-                        .font(PaladalaTheme.FontRole.labelMono)
-                    Spacer()
-                    Text("01")
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .foregroundStyle(PaladalaTheme.paper)
-                        .padding(6)
-                        .background(PaladalaTheme.ink)
-                }
-                .padding(10)
-                .background(PaladalaTheme.biliPink)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
-            }
-
-            Divider().padding(.vertical, 4)
-
-            VStack(alignment: .leading, spacing: 12) {
-                Label("功能開關", systemImage: "switch.2")
-                    .font(PaladalaTheme.FontRole.labelMono)
-                featureToggle(
-                    title: "彈幕",
-                    symbol: "text.bubble.fill",
-                    isOn: $danmakuEnabled
-                )
-                featureToggle(
-                    title: "後臺音訊",
-                    symbol: "speaker.wave.2.fill",
-                    isOn: $backgroundAudio
-                )
-                featureToggle(
-                    title: "iCloud 同步",
-                    symbol: "icloud.fill",
-                    isOn: $iCloudSync,
-                    disabled: !ICloudSync.shared.isAvailable
-                )
-            }
-        }
-        .padding(PaladalaTheme.Spacing.content)
-        .paladalaStreetPanel(fill: PaladalaTheme.paper)
-    }
-
-    private func featureToggle(
-        title: String,
-        symbol: String,
-        isOn: Binding<Bool>,
-        disabled: Bool = false
-    ) -> some View {
-        Button {
-            guard !disabled else { return }
-            Haptics.selection()
-            isOn.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: symbol)
-                    .font(.body.weight(.black))
-                Text(title)
-                    .font(PaladalaTheme.FontRole.labelMono)
-                Spacer()
-                Image(systemName: isOn.wrappedValue ? "checkmark.square.fill" : "square")
-                    .font(.body.weight(.black))
-            }
-            .foregroundStyle(PaladalaTheme.ink)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(isOn.wrappedValue ? PaladalaTheme.biliPink : PaladalaTheme.coolGray)
-            .overlay {
-                Rectangle()
-                    .strokeBorder(
-                        PaladalaTheme.ink,
-                        lineWidth: PaladalaTheme.borderWidth
-                    )
-            }
-        }
-        .buttonStyle(PaladalaPressBounceButtonStyle())
-        .opacity(disabled ? 0.45 : 1)
-        .accessibilityValue(isOn.wrappedValue ? "開啟" : "關閉")
-    }
-
-    private func themeIcon(_ mode: ThemeMode) -> String {
-        switch mode {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max.fill"
-        case .dark: return "moon.fill"
-        }
-    }
-
-    @ViewBuilder
-    private var ctaStack: some View {
-        VStack(spacing: 10) {
-            Button {
-                Haptics.tap()
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                    currentPage += 1
-                }
-            } label: {
-                Text("下一步")
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .background(PaladalaTheme.biliPink)
-                    .overlay {
-                        Rectangle()
-                            .strokeBorder(
-                                PaladalaTheme.ink,
-                                lineWidth: PaladalaTheme.borderWidth
-                            )
+                    Button {
+                        if page == .account {
+                            Haptics.tap()
+                            onFinish()
+                        } else {
+                            move(by: 1)
+                        }
+                    } label: {
+                        Text(page == .account ? "開始使用" : "繼續")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, minHeight: 28)
                     }
-                    .background {
-                        Rectangle()
-                            .fill(PaladalaTheme.ink)
-                            .offset(
-                                x: PaladalaTheme.hardShadowOffset,
-                                y: PaladalaTheme.hardShadowOffset
-                            )
-                    }
-            }
-            .buttonStyle(PaladalaPressBounceButtonStyle())
-
-            Button {
-                Haptics.tap()
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                    didOnboard = true
-                }
-            } label: {
-                Text("跳過，使用預設")
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .foregroundStyle(PaladalaTheme.mutedInk)
-            }
-            .buttonStyle(.plain)
-        }
-    }
-}
-
-// MARK: - iOS Native variant
-//
-// Street's onboarding carries the brand's hard-edged, mono-cap
-// visual language into the first-launch experience (uppercase
-// titles, hard-bordered hero icons, mono-spaced labels).  The iOS
-// Native variant follows HIG instead: SF Pro text styles at the
-// standard sizes, largeTitle-style hero icons on a soft
-// `systemGroupedBackground` page, and a per-page system-tint CTA
-// at the bottom.  The preferences page becomes a 設計風格 picker
-// (3 cards) + 功能開關 list of `.switch` toggles.
-
-private struct OnboardingViewNative: View {
-    @Binding var currentPage: Int
-    let pages: [OnboardingPage]
-    @AppStorage("paladala.didOnboard") private var didOnboard = false
-    @EnvironmentObject private var router: AppRouter
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color(uiColor: .systemGroupedBackground)
-                .ignoresSafeArea()
-
-            TabView(selection: $currentPage) {
-                ForEach(Array(pages.enumerated()), id: \.offset) { index, page in
-                    OnboardingNativePageView(
-                        page: page,
-                        isLastPage: index == pages.count - 1,
-                        currentPage: $currentPage
-                    )
-                    .tag(index)
+                    .paladalaButton(prominent: true)
+                    .controlSize(.large)
+                    .accessibilityIdentifier("onboarding.next")
                 }
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .animation(.easeOut(duration: 0.2), value: currentPage)
+        }
+        .frame(maxWidth: 440)
+        .padding(.horizontal, PaladalaTheme.Spacing.xxl)
+        .padding(.bottom, isCompact ? 4 : PaladalaTheme.Spacing.l)
+    }
 
-            // Top-right "跳過" text button — HIG convention for
-            // modal onboarding flows.  Hidden on the last page
-            // where the bottom CTA replaces it.
-            if currentPage < pages.count - 1 {
-                Button {
-                    Haptics.tap()
-                    didOnboard = true
-                } label: {
-                    Text("跳過")
-                        .font(.body)
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, 20)
-                .padding(.top, 8)
-            }
+    private func move(by offset: Int) {
+        guard let next = Page(rawValue: page.rawValue + offset) else { return }
+        Haptics.selection()
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
+            page = next
         }
     }
 }
 
-private struct OnboardingNativePageView: View {
-    let page: OnboardingPage
-    let isLastPage: Bool
-    @Binding var currentPage: Int
-    @AppStorage("paladala.didOnboard") private var didOnboard = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 48)
-
-            if page.kind == .preferences {
-                // Preferences page renders its own header + content.
-                // Marketing pages render the hero + title + subtitle.
-                OnboardingNativePreferencesView()
-            } else {
-                heroIcon
-
-                Text(page.title)
-                    .font(.title.weight(.bold))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 32)
-                    .padding(.horizontal, 16)
-
-                Text(page.subtitle)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 12)
-                    .padding(.horizontal, 32)
-
-                Spacer()
-            }
-
-            ctaButton
-                .padding(.horizontal, 24)
-                .padding(.bottom, 32)
-        }
-    }
-
-    private var heroIcon: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 32, style: .continuous)
-                .fill(heroGradient)
-                .frame(width: 140, height: 140)
-            Image(systemName: page.symbol)
-                .font(.system(size: 64, weight: .bold))
-                .foregroundStyle(.white)
-        }
-        .modifier(OnboardingHeroGlass())
-    }
-
-/// iOS 26: a subtle interactive glass sheen over the hero
-/// squircle so it reads as part of the same material system
-/// as the rest of the app. Older SDKs render it plain.
-private struct OnboardingHeroGlass: ViewModifier {
-    func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.clear, in: .rect(cornerRadius: 32))
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}
-
-    /// Per-page gradient chosen to match the page's icon.  Mirrors
-    /// the mockup's pink / purple / green swatches; the .pink and
-    /// .purple use the same starting tone as `biliPink` so the
-    /// brand still reads through the iOS Native wrapper.
-    private var heroGradient: LinearGradient {
-        switch page.symbol {
-        case "play.rectangle.on.rectangle.fill":
-            return LinearGradient(
-                colors: [
-                    Color(red: 1.0, green: 0.42, blue: 0.42),
-                    Color(red: 0.77, green: 0.27, blue: 0.41)
-                ],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-        case "pip.exit":
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.345, green: 0.337, blue: 0.839),
-                    Color(red: 0.686, green: 0.322, blue: 0.871)
-                ],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-        case "person.crop.circle.badge.checkmark":
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.204, green: 0.78, blue: 0.349),
-                    Color(red: 0.188, green: 0.69, blue: 0.314)
-                ],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-        default:
-            return LinearGradient(
-                colors: [Color.accentColor.opacity(0.85), Color.accentColor],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-        }
-    }
-
-    private var ctaButton: some View {
-        Button {
-            Haptics.tap()
-            if isLastPage {
-                didOnboard = true
-            } else {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    currentPage += 1
-                }
-            }
-        } label: {
-            Text(isLastPage ? "開始使用" : "繼續")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 50)
-        }
-        .modifier(OnboardingCTAStyle())
-    }
-}
-
-/// Liquid-glass capsule CTA on iOS 26; solid accent rounded
-/// rect on older SDKs where glass doesn't exist.
-private struct OnboardingCTAStyle: ViewModifier {
-    func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular.tint(Color.accentColor).interactive(), in: Capsule())
-        } else {
-            content
-                .background(
-                    Color.accentColor,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
-        }
-        #else
-        content
-            .background(
-                Color.accentColor,
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-        #endif
-    }
-}
-
-private struct OnboardingNativePreferencesView: View {
-    @AppStorage("paladala.glassStyle") private var glassStyleRaw = GlassStyle.liquid.rawValue
+private struct OnboardingPreferences: View {
     @AppStorage("paladala.danmakuEnabled") private var danmakuEnabled = true
     @AppStorage("paladala.backgroundAudio") private var backgroundAudio = false
     @AppStorage("paladala.iCloudSync") private var iCloudSync = false
-    @State private var glassLevel = Double(GlassStyle.liquid.level)
-
-    private var glassStyle: GlassStyle {
-        GlassStyle(level: Int(glassLevel))
-    }
+    @ObservedObject private var sync = ICloudSync.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("挑你喜歡的風格")
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(.primary)
-                Text("選擇後可在設定中隨時切換")
-                    .font(.subheadline)
+        VStack(spacing: PaladalaTheme.Spacing.xl) {
+            VStack(spacing: PaladalaTheme.Spacing.s) {
+                Text("選擇你的偏好")
+                    .font(.title.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("之後可在「我的」隨時更改")
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 24)
-
-            sectionHeader("玻璃風格")
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("介面玻璃效果")
-                        .font(.body.weight(.semibold))
-                    Spacer()
-                    Text(glassStyle.title)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Slider(value: $glassLevel, in: 0...4)
-                    .onChange(of: glassLevel) { _, newValue in
-                        glassStyleRaw = GlassStyle(level: Int(newValue)).rawValue
-                        Haptics.selection()
+            .multilineTextAlignment(.center)
+            PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: 4) {
+                VStack(spacing: PaladalaTheme.Spacing.l) {
+                    GlassStylePicker()
+                        .padding(PaladalaTheme.Spacing.l)
+                        .paladalaGlassSurface(in: panel)
+                    VStack(spacing: PaladalaTheme.Spacing.m) {
+                        Toggle("彈幕", systemImage: "text.bubble", isOn: $danmakuEnabled)
+                        Divider()
+                        Toggle("後臺音訊", systemImage: "speaker.wave.2", isOn: $backgroundAudio)
+                        Divider()
+                        Toggle("iCloud 同步", systemImage: "icloud", isOn: $iCloudSync)
+                            .disabled(!sync.isAvailable)
                     }
-                    .onAppear {
-                        glassLevel = Double(
-                            (GlassStyle(rawValue: glassStyleRaw) ?? .liquid).level
-                        )
-                    }
-                HStack {
-                    Text("無")
-                    Spacer()
-                    Text("液體玻璃")
+                    .toggleStyle(.switch)
+                    .padding(PaladalaTheme.Spacing.l)
+                    .paladalaGlassSurface(in: panel)
                 }
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
             }
-            .padding(16)
-            .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .padding(.horizontal, 20)
-
-            sectionHeader("功能開關")
-            VStack(spacing: 0) {
-                toggleRow("彈幕", symbol: "text.bubble.fill", isOn: $danmakuEnabled)
-                Divider().padding(.leading, 50)
-                toggleRow("後臺音訊", symbol: "speaker.wave.2.fill", isOn: $backgroundAudio)
-                Divider().padding(.leading, 50)
-                toggleRow(
-                    "iCloud 同步",
-                    symbol: "icloud.fill",
-                    isOn: $iCloudSync,
-                    disabled: !ICloudSync.shared.isAvailable
-                )
-            }
-            .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .padding(.horizontal, 20)
         }
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .textCase(.uppercase)
-            .tracking(0.4)
-            .padding(.leading, 24)
-    }
-
-    private func toggleRow(
-        _ title: String,
-        symbol: String,
-        isOn: Binding<Bool>,
-        disabled: Bool = false
-    ) -> some View {
-        Toggle(isOn: isOn) {
-            HStack(spacing: 14) {
-                Image(systemName: symbol)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22)
-                Text(title)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-            }
-        }
-        .toggleStyle(.switch)
-        .disabled(disabled)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .opacity(disabled ? 0.45 : 1)
+    private var panel: RoundedRectangle {
+        RoundedRectangle(cornerRadius: PaladalaTheme.heroRadius, style: .continuous)
     }
 }

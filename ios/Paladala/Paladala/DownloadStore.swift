@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Persistent, on-disk record of every video the user has
@@ -11,19 +12,9 @@ import Foundation
 /// -----------------
 ///
 /// `DownloadStore` is a `@MainActor` `ObservableObject` —
-/// SwiftUI views can observe `records` directly.  All disk
-/// I/O hops onto a dedicated background `DispatchQueue` so
-/// the main thread is never blocked by the manifest rewrite
-/// (the manifest is small — order of 200 bytes per record —
-/// but `Data.write(to:options: .atomic)` does an
-/// `fsync`-equivalent and is unpredictable on a hot path).
-///
-/// The on-disk manifest is rewritten via `Data.write(to:
-/// options: .atomic)` so a crash mid-write cannot leave the
-/// user with a partial JSON file.  iOS replaces the file
-/// atomically via a temporary + rename, and the old content
-/// is recoverable from the OS-level recycle bin if the
-/// rename never happens.
+/// SwiftUI views can observe `records` directly. Initial hydration
+/// is synchronous. Mutations run on a background queue and
+/// publish only after the atomic manifest write succeeds.
 ///
 /// Storage location
 /// ----------------
@@ -45,8 +36,7 @@ final class DownloadStore: ObservableObject {
     /// Root of every download-related file the store owns.
     /// `Caches/Paladala/Downloads/` — `manifest.json` lives at
     /// the root, with two child directories:
-    ///   - `in_progress/{bvid}/` — staging, never read by the
-    ///     player
+    ///   - `in_progress/` — attempt staging, never read by the player
     ///   - `ready/{bvid}/`       — atomic-swap destination
     /// Marked `nonisolated` so `DownloadManager`'s URLSession
     /// delegate (which runs on a non-MainActor queue) can
@@ -69,24 +59,16 @@ final class DownloadStore: ObservableObject {
     nonisolated static let manifestURL: URL = rootURL
         .appendingPathComponent("manifest.json")
 
-    /// Background queue.  Serial, so two concurrent writes do
-    /// not race.  All disk I/O for the manifest + on-disk
-    /// layout hops here.
+    /// Serializes migration and writes to the manifest and download directories.
     private let ioQueue = DispatchQueue(
         label: "Paladala.DownloadStore.io",
         qos: .userInitiated
     )
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    nonisolated private let storageRoot: URL
+    private var lastMutation: Task<Void, Never>?
 
-    private init() {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        enc.dateEncodingStrategy = .iso8601
-        self.encoder = enc
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        self.decoder = dec
+    init(rootURL: URL = DownloadStore.rootURL) {
+        self.storageRoot = rootURL
 
         // Hydrate the in-memory record list before the
         // singleton first becomes visible to callers.
@@ -97,17 +79,6 @@ final class DownloadStore: ObservableObject {
         // The manifest is tiny (~200 bytes per record); even
         // hundreds of records decode in <5 ms on cold cache,
         // which is acceptable as launch work.
-        //
-        // Without this, a user tapping a downloaded video
-        // from the Home feed races the old async hydration
-        // in `loadFromDisk()` (the `PaladalaAppDelegate` fired
-        // it inside a fire-and-forget `Task { @MainActor in
-        // … }`).  `record(for:)` returned nil, the
-        // offline-first branch in
-        // `VideoDetailViewModel.load` was skipped, and the
-        // VM tried the online `repository.playback(for:)`,
-        // which fails offline even though the bytes are
-        // sitting in `Caches/Paladala/Downloads/ready/{bvid}/`.
         self.records = hydrateFromDiskSync()
         migrateLegacyLayouts()
     }
@@ -146,24 +117,7 @@ final class DownloadStore: ObservableObject {
 
     // MARK: lifecycle
 
-    /// Read the manifest from disk and rebuild the in-memory
-    /// record list.  Synchronous: the manifest is small
-    /// (~200 bytes per record) and decoding is fast, so we
-    /// do it on the caller's thread rather than hopping
-    /// through `ioQueue`.  `init()` already calls this at
-    /// launch so callers can rely on `records` being
-    /// populated before `.shared` first appears — this
-    /// method is kept public for explicit refreshes (e.g.
-    /// after an external write to the manifest, which we do
-    /// not currently do).
-    func loadFromDisk() {
-        records = hydrateFromDiskSync()
-    }
-
-    /// Pure read-and-decode helper used by `init()` and
-    /// `loadFromDisk()`.  Creates the on-disk directory
-    /// layout as a side effect so callers do not have to
-    /// remember to do so separately.
+    /// Create the directory layout and hydrate records during initialization.
     ///
     /// Path-storage note: the on-disk directory
     /// (`Caches/Paladala/Downloads/ready/{bvid}/`) is *never*
@@ -178,15 +132,15 @@ final class DownloadStore: ObservableObject {
     private func hydrateFromDiskSync() -> [DownloadRecord] {
         do {
             try FileManager.default.createDirectory(
-                at: Self.rootURL,
+                at: storageRoot,
                 withIntermediateDirectories: true
             )
             try FileManager.default.createDirectory(
-                at: Self.inProgressURL,
+                at: inProgressDirectory,
                 withIntermediateDirectories: true
             )
             try FileManager.default.createDirectory(
-                at: Self.readyURL,
+                at: readyDirectory,
                 withIntermediateDirectories: true
             )
         } catch {
@@ -194,10 +148,10 @@ final class DownloadStore: ObservableObject {
         }
         let onDisk: [DownloadRecord]
         do {
-            let data = try Data(contentsOf: Self.manifestURL)
-            onDisk = (try? self.decoder.decode(
-                [DownloadRecord].self, from: data
-            )) ?? []
+            let data = try Data(contentsOf: manifestFile)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            onDisk = try decoder.decode([DownloadRecord].self, from: data)
         } catch {
             // File missing is the common case on first
             // launch — not an error.  Any other read
@@ -284,6 +238,22 @@ final class DownloadStore: ObservableObject {
         return true
     }
 
+    /// Both Downloads and ordinary detail routes can open a completed
+    /// MP4 after the original init/media files have been removed.
+    func localPlayback(for record: DownloadRecord) -> BiliPlayback? {
+        guard hasCompleteLocalBytes(for: record) else { return nil }
+        let merged = mergedFileURLs(for: record.bvid)
+        let canPlayMerged = merged.video != nil && (record.dash.audio == nil || merged.audio != nil)
+        return BiliPlayback(
+            dash: record.dash, fallbackURL: nil, referer: record.referer,
+            localContext: LocalPlaybackContext(
+                directory: readyDirectory(for: record.bvid),
+                mergedVideo: canPlayMerged ? merged.video : nil,
+                mergedAudio: canPlayMerged ? merged.audio : nil
+            )
+        )
+    }
+
     /// Returns the URLs of the merged mp4 files for `bvid`, or
     /// `nil` for the video slot when the merge has not run.
     /// Used by `VideoDetailViewModel` to populate
@@ -305,149 +275,75 @@ final class DownloadStore: ObservableObject {
         return (video, audio)
     }
 
-    /// Sum of the byte sizes of every file under `directory`.
-    /// Returns 0 when the directory does not exist.  Used by
-    /// the post-move integrity check in `add(_:)` to make a
-    /// no-bytes-moved failure mode visible — without this
-    /// `moveItem` can succeed (returning no error) while the
-    /// destination is empty, and the manifest then records a
-    /// download that has no bytes.
-    /// `nonisolated` because the only state touched is the
-    /// `FileManager` singleton (thread-safe) and the input
-    /// URL; the caller (ioQueue worker) is on a background
-    /// queue, not MainActor.
-    nonisolated private func directorySize(_ directory: URL) -> Int64 {
-        let fm = FileManager.default
-        guard let enumerator = fm.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.fileSizeKey]
-        ) else { return 0 }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            if let size = (try? fileURL.resourceValues(
-                forKeys: [.fileSizeKey]
-            ))?.totalFileAllocatedSize {
-                total += Int64(size)
-            }
-        }
-        return total
-    }
-
     // MARK: directory helpers
 
-    /// On-disk directory for a `bvid` in the ready (final)
-    /// state.  Computed from `readyURL` so the URL stays
-    /// valid even if iOS rotates the Caches container.
-    /// On-disk directory for a `bvid` in the ready (final)
-    /// state.  Computed from `readyURL` so the URL stays
-    /// valid even if iOS rotates the Caches container.
-    /// `nonisolated` because the ioQueue worker calls it
-    /// from a background `DispatchQueue`.
-    nonisolated func readyDirectory(for bvid: String) -> URL {
-        Self.readyURL.appendingPathComponent(bvid, isDirectory: true)
+    nonisolated private var readyDirectory: URL {
+        storageRoot.appendingPathComponent("ready", isDirectory: true)
     }
 
-    /// On-disk directory for a `bvid` in the in-progress
-    /// (staging) state.  Symmetric to `readyDirectory(for:)`.
+    nonisolated private var inProgressDirectory: URL {
+        storageRoot.appendingPathComponent("in_progress", isDirectory: true)
+    }
+
+    nonisolated private var manifestFile: URL {
+        storageRoot.appendingPathComponent("manifest.json")
+    }
+
+    nonisolated func readyDirectory(for bvid: String) -> URL {
+        readyDirectory.appendingPathComponent(bvid, isDirectory: true)
+    }
+
     nonisolated func inProgressDirectory(for bvid: String) -> URL {
-        Self.inProgressURL.appendingPathComponent(bvid, isDirectory: true)
+        inProgressDirectory.appendingPathComponent(bvid, isDirectory: true)
     }
 
     // MARK: mutation
 
-    /// Promote a finished download into the ready state.  The
-    /// `in_progress/{bvid}/` directory is moved to
-    /// `ready/{bvid}/` (atomic on APFS), the manifest is
-    /// rewritten, and the in-memory `records` is updated.
-    ///
-    /// Post-move verification: after `moveItem` returns, the
-    /// caller is told "the bytes are on disk in `ready/{bvid}/`".
-    /// In practice we have seen the move succeed at the
-    /// Foundation level (no `NSError`) while the destination
-    /// directory is empty — see diagnostic
-    /// `Paladala_Diagnostic_1782994463.txt` where
-    /// `ready/ total bytes: 0` immediately after a `move success`
-    /// event.  The root cause is OS-level `Caches/` purging that
-    /// races the move, plus a path mismatch where the staging
-    /// directory was empty before the move ran.  To avoid
-    /// poisoning the manifest with a phantom record, we stat
-    /// the destination right after the move and refuse to
-    /// persist the record when the bytes are not there.
-    func add(_ record: DownloadRecord) {
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            let staging = self.inProgressDirectory(for: record.bvid)
-            let destination = self.readyDirectory(for: record.bvid)
+    /// Promote staging and publish the record after the manifest is committed.
+    func add(
+        _ record: DownloadRecord,
+        stagingDirectory: URL? = nil,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        let staging = stagingDirectory ?? inProgressDirectory(for: record.bvid)
+        enqueueMutation(completion: completion) { snapshot in
+            var updated = snapshot.filter { $0.bvid != record.bvid }
+            updated.append(record)
+            updated.sort { $0.downloadedAt > $1.downloadedAt }
             do {
-                // The destination might exist from a prior
-                // download of the same `bvid` (the user
-                // re-downloaded).  Remove it first so
-                // `moveItem` does not fail with
-                // `NSFileWriteFileExistsError`.
-                if FileManager.default.fileExists(
-                    atPath: destination.path
-                ) {
-                    try FileManager.default.removeItem(
-                        at: destination
-                    )
+                try self.updateReadyDirectory(for: record.bvid, staging: staging) { destination in
+                    guard self.hasCompleteLocalBytes(for: record) else {
+                        throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: destination.path])
+                    }
+                    try self.persist(updated)
                 }
-                try FileManager.default.moveItem(
-                    at: staging, to: destination
-                )
-                diagLog(.download, "DownloadStore move success",
-                        details: [
-                            "bvid": record.bvid,
-                            "from": staging.lastPathComponent,
-                            "to": destination.lastPathComponent
-                        ])
+                diagLog(.download, "DownloadStore download committed", details: ["bvid": record.bvid])
+                return updated
             } catch {
-                bpLog("DownloadStore move failed: \(error)")
-                diagLog(.download, "DownloadStore move failed",
-                        details: [
-                            "bvid": record.bvid,
-                            "from": staging.lastPathComponent,
-                            "to": destination.lastPathComponent,
-                            "error": "\(error)"
-                        ])
-                // Recover: drop the staging dir to avoid
-                // growing the in_progress folder unbounded.
                 try? FileManager.default.removeItem(at: staging)
-                return
+                diagLog(.download, "DownloadStore add failed",
+                        details: ["bvid": record.bvid, "error": "\(error)"])
+                bpLog("DownloadStore add failed: \(error)")
+                return nil
             }
-            // Post-move integrity check.  If the destination
-            // directory is missing the expected init / media
-            // files we MUST NOT persist the manifest entry —
-            // otherwise the next launch surfaces a "downloaded"
-            // record whose bytes the player cannot find.  Log
-            // a single high-signal diagnostic and fall back to
-            // cleaning the empty destination.
-            if !self.hasCompleteLocalBytes(for: record) {
-                let size = self.directorySize(destination)
-                bpLog("DownloadStore post-move verify failed: \(record.bvid) dir=\(destination.path) size=\(size)")
-                diagLog(.download, "DownloadStore post-move verify failed",
-                        details: [
-                            "bvid": record.bvid,
-                            "destination": destination.path,
-                            "destinationSize": size
-                        ])
-                try? FileManager.default.removeItem(at: destination)
-                return
-            }
-            self.appendRecord(record)
         }
     }
 
-    /// Remove a record (and the on-disk directory).  No-op if
-    /// the record does not exist.  Used by the
-    /// swipe-to-delete action in `DownloadedVideosView`.
-    func remove(bvid: String) {
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            let directory = self.readyDirectory(for: bvid)
-            try? FileManager.default.removeItem(at: directory)
-            Task { @MainActor in
-                self.records.removeAll { $0.bvid == bvid }
-                self.persistAsync()
+    /// Remove a saved download and its ready directory.
+    func remove(bvid: String, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
+        enqueueMutation(completion: completion) { snapshot in
+            let updated = snapshot.filter { $0.bvid != bvid }
+            guard updated.count != snapshot.count else { return nil }
+            do {
+                try self.updateReadyDirectory(for: bvid, staging: nil) { _ in
+                    try self.persist(updated)
+                }
+                return updated
+            } catch {
+                diagLog(.download, "DownloadStore remove failed",
+                        details: ["bvid": bvid, "error": "\(error)"])
+                bpLog("DownloadStore remove failed: \(error)")
+                return nil
             }
         }
     }
@@ -476,36 +372,71 @@ final class DownloadStore: ObservableObject {
 
     // MARK: internal mutation
 
-    /// Insert + persist a new record.  Caller has already
-    /// moved the staging directory into place.
-    ///
-    /// Marked `nonisolated` so it is callable from the
-    /// background `ioQueue` (in `add(_:)`); the actual
-    /// mutation hops to the main actor via `Task { @MainActor in … }`.
-    /// `records` is `@MainActor`-isolated because SwiftUI
-    /// views observe it directly.
-    nonisolated fileprivate func appendRecord(_ record: DownloadRecord) {
-        Task { @MainActor in
-            self.records.removeAll { $0.bvid == record.bvid }
-            self.records.append(record)
-            self.records.sort { $0.downloadedAt > $1.downloadedAt }
-            self.persistAsync()
+    /// A later mutation takes its snapshot after the previous one publishes.
+    private func enqueueMutation(
+        completion: (@MainActor @Sendable (Bool) -> Void)?,
+        _ mutation: @escaping @Sendable ([DownloadRecord]) -> [DownloadRecord]?
+    ) {
+        let previous = lastMutation
+        lastMutation = Task {
+            await previous?.value
+            let snapshot = records
+            let updated = await withCheckedContinuation { continuation in
+                ioQueue.async {
+                    continuation.resume(returning: mutation(snapshot))
+                }
+            }
+            if let updated {
+                records = updated
+            }
+            completion?(updated != nil)
         }
     }
 
-    /// Write the in-memory `records` to `manifest.json`.  Safe
-    /// to call repeatedly — `Data.write(to:options:
-    /// .atomic)` is idempotent.
-    fileprivate func persistAsync() {
-        let snapshot = records
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                let data = try self.encoder.encode(snapshot)
-                try data.write(to: Self.manifestURL, options: .atomic)
-            } catch {
-                bpLog("DownloadStore persist failed: \(error)")
-            }
+    /// Set aside existing bytes until the corresponding manifest change commits.
+    nonisolated private func updateReadyDirectory(
+        for bvid: String,
+        staging: URL?,
+        commit: (URL) throws -> Void
+    ) throws {
+        let fm = FileManager.default
+        let destination = readyDirectory(for: bvid)
+        let backup = readyDirectory.appendingPathComponent(".rollback-\(UUID().uuidString)", isDirectory: true)
+        let hadPrevious = fm.fileExists(atPath: destination.path)
+        if hadPrevious {
+            try fm.moveItem(at: destination, to: backup)
         }
+
+        var promoted = false
+        do {
+            if let staging {
+                try fm.moveItem(at: staging, to: destination)
+                promoted = true
+            }
+            try commit(destination)
+        } catch {
+            do {
+                if promoted, fm.fileExists(atPath: destination.path) {
+                    try fm.removeItem(at: destination)
+                }
+                if hadPrevious {
+                    try fm.moveItem(at: backup, to: destination)
+                }
+            } catch {
+                bpLog("DownloadStore rollback failed for \(bvid): \(error)")
+            }
+            throw error
+        }
+        if hadPrevious {
+            try? fm.removeItem(at: backup)
+        }
+    }
+
+    nonisolated private func persist(_ records: [DownloadRecord]) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(records)
+        try data.write(to: manifestFile, options: .atomic)
     }
 }

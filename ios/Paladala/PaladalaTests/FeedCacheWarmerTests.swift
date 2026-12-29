@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Paladala
 
@@ -25,6 +26,20 @@ final class FeedCacheWarmerTests: XCTestCase {
     override func tearDown() async throws {
         try? FileManager.default.removeItem(at: tmpDir)
         try await super.tearDown()
+    }
+
+    func testPaginationTracksTheCurrentTrailingIDsAfterFeedChanges() {
+        let first = BiliVideo.testStub(bvid: "BV1")
+        let second = BiliVideo.testStub(bvid: "BV2")
+        let third = BiliVideo.testStub(bvid: "BV3")
+        var feed = [first, second, third]
+        XCTAssertFalse(feed.isNearEnd(first, within: 2))
+        XCTAssertTrue(feed.isNearEnd(second, within: 2))
+        XCTAssertTrue(feed.isNearEnd(first, within: 4))
+        feed.removeLast()
+        XCTAssertFalse(feed.isNearEnd(third, within: 2))
+        XCTAssertTrue(feed.isNearEnd(first, within: 2))
+        XCTAssertFalse(feed.isNearEnd(second, within: 0))
     }
 
     func test_seed_returnsNil_whenFileMissing() async {
@@ -57,6 +72,116 @@ final class FeedCacheWarmerTests: XCTestCase {
         try payload.write(to: tmpDir.appendingPathComponent("home.json"))
         let cards = await sut.seedFromCache(key: "home")
         XCTAssertNil(cards)
+    }
+
+    @MainActor
+    func testFirstSnapshotWriteCreatesTheCacheDirectory() async {
+        let directory = tmpDir.appendingPathComponent("new-cache", isDirectory: true)
+        let warmer = FeedCacheWarmer(directory: directory)
+        let missing = await warmer.seedFromCache(key: "home")
+        XCTAssertNil(missing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+
+        await warmer.write(cards: [BiliVideo.testStub(bvid: "cached")], key: "home").value
+        let cached = await warmer.seedFromCache(key: "home")
+        XCTAssertEqual(cached?.map(\.bvid), ["cached"])
+    }
+
+    @MainActor
+    func testHomeNetworkFinishesWhileSnapshotReadIsPending() async {
+        let model = HomeViewModel()
+        let repository = makeRepository(protocolClass: FailingHomeFeedProtocol.self)
+        let (snapshots, reader) = AsyncStream<[BiliVideo]>.makeStream()
+        let networkFinished = expectation(description: "Home network load finished")
+        let observation = model.$isLoading.dropFirst().first { !$0 }
+            .sink { _ in networkFinished.fulfill() }
+        defer { observation.cancel() }
+
+        let load = Task {
+            await model.bootstrap(repository: repository) {
+                await snapshots.first { @Sendable _ in true }
+            }
+        }
+        let outcome = await XCTWaiter.fulfillment(of: [networkFinished], timeout: 5)
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertTrue(model.videos.isEmpty)
+
+        reader.yield([BiliVideo.testStub(bvid: "cached")])
+        reader.finish()
+        await load.value
+        XCTAssertEqual(model.videos.map(\.bvid), ["cached"])
+        XCTAssertFalse(model.isShowingBundledFallback)
+    }
+
+    @MainActor
+    func testHomeSnapshotPaintsDuringNetworkAndCancelledStartupCanRetry() async {
+        let model = HomeViewModel()
+        let repository = makeRepository(protocolClass: PendingHomeFeedProtocol.self)
+        let cached = [BiliVideo.testStub(bvid: "cached")]
+        let snapshotPainted = expectation(description: "Cached feed published")
+        let observation = model.$videos.first { !$0.isEmpty }
+            .sink { _ in snapshotPainted.fulfill() }
+        defer { observation.cancel() }
+
+        let load = Task { await model.bootstrap(repository: repository) { cached } }
+        let outcome = await XCTWaiter.fulfillment(of: [snapshotPainted], timeout: 5)
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertTrue(model.isLoading)
+        load.cancel()
+        await load.value
+
+        let retryRepository = makeRepository(protocolClass: FailingHomeFeedProtocol.self)
+        var readAgain = false
+        await model.bootstrap(repository: retryRepository) {
+            readAgain = true
+            return cached
+        }
+        XCTAssertTrue(readAgain)
+        XCTAssertEqual(model.videos.map(\.bvid), ["cached"])
+        XCTAssertFalse(model.isLoading)
+    }
+
+    @MainActor
+    func testLateHomeSnapshotDoesNotAppearInNewCategory() async {
+        let model = HomeViewModel()
+        let repository = makeRepository(protocolClass: FailingHomeFeedProtocol.self)
+        let (snapshots, reader) = AsyncStream<[BiliVideo]>.makeStream()
+        let snapshotRequested = expectation(description: "Snapshot read started")
+        let load = Task {
+            await model.bootstrap(repository: repository) {
+                snapshotRequested.fulfill()
+                return await snapshots.first { @Sendable _ in true }
+            }
+        }
+        let outcome = await XCTWaiter.fulfillment(of: [snapshotRequested], timeout: 5)
+        XCTAssertEqual(outcome, .completed)
+
+        model.category = .popular
+        await model.load(repository: repository)
+        reader.yield([BiliVideo.testStub(bvid: "cached")])
+        reader.finish()
+        await load.value
+        XCTAssertTrue(model.videos.isEmpty)
+        XCTAssertNotNil(model.errorMessage)
+    }
+
+    private func makeRepository(protocolClass: URLProtocol.Type) -> PaladalaRepository {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [protocolClass]
+        return PaladalaRepository(apiClient: BilibiliAPIClient(session: URLSession(configuration: configuration)))
+    }
+}
+
+private class PendingHomeFeedProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {}
+    override func stopLoading() {}
+}
+
+private final class FailingHomeFeedProtocol: PendingHomeFeedProtocol, @unchecked Sendable {
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
     }
 }
 

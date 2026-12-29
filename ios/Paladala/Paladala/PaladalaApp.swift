@@ -1,25 +1,26 @@
 import AVFoundation
+import Combine
 import SwiftUI
-import DesignSystem
 import UIKit
 
 @main
 struct PaladalaApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var downloadGraceToken: UIBackgroundTaskIdentifier = .invalid
+    // HomeView alone observes mutations. The initial request survives the
+    // transition from the welcome pages to the tab hierarchy.
+    @State private var homeModel: HomeViewModel
+    @State private var didStartServices = false
+    @State private var downloadGrace: DownloadBackgroundGrace?
     @UIApplicationDelegateAdaptor(PaladalaAppDelegate.self) private var appDelegate
-    @StateObject private var router = AppRouter()
-    @StateObject private var authStore = AuthStore()
+    @StateObject private var router: AppRouter
+    @StateObject private var authStore: AuthStore
     @StateObject private var repository: PaladalaRepository
     @StateObject private var networkMonitor = NetworkMonitor()
     @StateObject private var miniPlayerStore = MiniPlayerStore()
     @StateObject private var errorCenter = AppErrorCenter.shared
     @AppStorage("paladala.themeMode") private var themeMode: ThemeMode = .system
     @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
-    @AppStorage("paladala.designVariant") private var designVariant: DesignVariant = .expressive
     @AppStorage("paladala.streetMigrationVersion") private var streetMigrationVersion = 0
-
-    @AppStorage("paladala.expressiveSeed") private var expressiveSeed = "#FF6194"
 
     init() {
         let defaults = UserDefaults.standard
@@ -28,37 +29,12 @@ struct PaladalaApp: App {
             rawValue: defaults.string(forKey: "paladala.designVariant"),
             migrationVersion: defaults.integer(forKey: "paladala.expressiveMigrationVersion")
         )
-        defaults.set(variant.rawValue, forKey: "paladala.designVariant")
-        defaults.set(1, forKey: "paladala.expressiveMigrationVersion")
-        if needsExpressiveMigration {
-            ICloudSync.shared.mirror(key: "paladala.designVariant", value: variant.rawValue)
+        if defaults.string(forKey: "paladala.designVariant") != variant.rawValue {
+            defaults.set(variant.rawValue, forKey: "paladala.designVariant")
         }
-        PaladalaTheme.apply(variant)
-        PaladalaTheme.expressiveTheme = DSTheme(seedHex: defaults.string(forKey: "paladala.expressiveSeed") ?? "#FF6194")
-        Self.configureStreetAppearance()
-        // PR-fix-2026-07-10: apply the persisted design variant
-        // before any view renders so the very first paint
-        // already uses the right token values.  Can't read
-        // the `@AppStorage` wrapper here — those properties
-        // aren't populated until SwiftUI sets them up at the
-        // first body render, so referencing `designVariant`
-        // in `init` trips "used before being initialized".
-        // Read the raw UserDefaults string instead.
-        if let raw = UserDefaults.standard.string(
-            forKey: "paladala.designVariant"
-        ) {
-            // Legacy migration: pre-2026 builds let users pick
-            // `DesignVariant.classic` ("經典 Liquid Glass").
-            // That case was removed from the user-facing pickers
-            // because it duplicated the iOS Native look in a
-            // way that didn't carry its own brand.  Map any
-            // persisted "classic" to `.streetRedesign` (the
-            // default) so old installs land on a supported
-            // variant instead of a deprecated one.
-            let variant = (raw == "classic")
-                ? .expressive
-                : (DesignVariant(rawValue: raw) ?? .expressive)
-            PaladalaTheme.apply(variant)
+        if needsExpressiveMigration {
+            defaults.set(1, forKey: "paladala.expressiveMigrationVersion")
+            ICloudSync.shared.mirror(key: "paladala.designVariant", value: variant.rawValue)
         }
         // PR-fix-2026-07-10: register the BG task handler during
         // the launch window.  Previously this happened in
@@ -85,41 +61,42 @@ struct PaladalaApp: App {
         Task.detached(priority: .userInitiated) {
             await BilibiliAPIClient.prewarmWbiKeys()
         }
-        // PR-A Task 10: pre-warm the HLS proxy listener off the
-        // launch critical path. The first video tap would
-        // otherwise pay the listener-startup cost synchronously
-        // (audit item #8). The .proxyListenerReady mark is
-        // emitted here, not inside prewarmProxyServer itself, so
-        // the milestone measures the actual ready time as seen
-        // by the app, not the time the call returned.
-        LaunchMetrics.shared.mark(.proxyListenerRequested)
-        Task.detached(priority: .userInitiated) {
-            await LocalHLSProxyServer.prewarmProxyServer()
-            LaunchMetrics.shared.mark(.proxyListenerReady)
-        }
-        // Cold-launch CDN speed test.  `CDNManager.ensureProbedOnLaunch()`
-        // is idempotent (per-process flag + per-launch TTL
-        // gate) and best-effort (any error is logged via
-        // `diagLog` and swallowed), so it's safe to fire
-        // unconditionally here.  When `autoPickEnabled` is on
-        // and the probe finds a faster host, `selectedHost`
-        // flips to the winner — the very first playback after
-        // the probe finishes (typically a few hundred ms after
-        // launch) goes to the new host without any UI flow.
-        // The `.cdnProbeRequested` / `.cdnProbeReady` markers
-        // show up in `PALADALA_COLD_START_DUMP=1` runs so we
-        // can see how long the GitHub `cdn.json` fetch + 6-host
-        // TLS probe took in the field.
-        Task.detached(priority: .userInitiated) {
-            await CDNManager.shared.ensureProbedOnLaunch()
-        }
         let repo = PaladalaRepository(apiClient: client)
-        // Do NOT clear `cookieProvider` here — the wired closure is
-        // installed in `body.onAppear` below. Clearing it in `init`
-        // opens a window where the first API request goes out
-        // anonymously, which the user perceives as "logged out on
-        // every fresh launch" until onAppear fires.
+        let auth = AuthStore()
+        let appRouter = AppRouter()
+        let feed = HomeViewModel()
+        _authStore = StateObject(wrappedValue: auth)
+        _router = StateObject(wrappedValue: appRouter)
         _repository = StateObject(wrappedValue: repo)
+        _homeModel = State(initialValue: feed)
+
+        // Install live providers before any feed work. Account changes are
+        // picked up by the next request without recreating the API client.
+        client.cookieProvider = { [weak auth] in auth?.activeAccount?.cookieHeader }
+        client.appConfigProvider = { [weak auth] in
+            guard let account = auth?.activeAccount else { return nil }
+            return BiliAppConfig(
+                buvid3: account.buvid3, mid: account.mid,
+                csrf: account.csrf, accessKey: account.accessKey
+            )
+        }
+        repo.onSessionExpired { [weak appRouter] in
+            _ = AppErrorCenter.shared.record(
+                BilibiliAPIError.sessionExpired,
+                context: "authentication.sessionExpired"
+            )
+            appRouter?.openLogin()
+        }
+
+        // Queue the feed before SwiftUI mounts the first tab. Keychain work
+        // stays out of init and must finish before the first signed request.
+        Task { @MainActor in
+            auth.bootstrap()
+            if auth.isLoggedIn {
+                Task { await auth.refreshActiveAccountVip() }
+            }
+            await feed.bootstrap(repository: repo, accountMid: auth.activeAccount?.mid ?? 0)
+        }
         // Log the cold start so the diagnostic report has a
         // clear "the session started here" anchor.  Also start
         // the network monitor now so the first `.session` event
@@ -159,11 +136,8 @@ struct PaladalaApp: App {
     }
 
     var body: some Scene {
-        let _ = PaladalaTheme.apply(designVariant)
-        let _ = { PaladalaTheme.expressiveTheme = DSTheme(seedHex: expressiveSeed) }()
         WindowGroup {
-            RootView(repository: repository)
-                .id(designVariant)
+            RootView(repository: repository, homeModel: homeModel)
                 .environmentObject(router)
                 .environmentObject(authStore)
                 .environmentObject(repository)
@@ -172,42 +146,14 @@ struct PaladalaApp: App {
                 .environmentObject(errorCenter)
                 .appErrorAlerts(errorCenter)
                 .font(PaladalaTheme.FontRole.body)
-                .dsTheme(DSTheme(seedHex: expressiveSeed))
-                .onChange(of: expressiveSeed) { _, seed in
-                    PaladalaTheme.expressiveTheme = DSTheme(seedHex: seed)
-                }
                 .preferredColorScheme(themeMode.colorScheme)
-                // PR-fix-2026-07-10: reapply the design variant
-                // whenever the user flips the Settings toggle.
-                // `PaladalaTheme` tokens are `static var` computed
-                // off `activeVariant`; this hook is the single
-                // place that mutates that global so every view
-                // re-render reads the new values.  `init()` also
-                // calls `apply` once on launch so the very first
-                // frame is already on the right variant.
-                .onChange(of: designVariant) { _, newValue in
-                    PaladalaTheme.apply(newValue)
-                }
                 .onAppear {
-                    // Preserve the stored enum/raw-value contract while moving
-                    // existing installs onto the elevated hard-shadow variant.
-                    // Both variants now use the same Street Minimal language;
-                    // `.material3` is the flatter print treatment.
+                    guard !didStartServices else { return }
+                    didStartServices = true
                     if streetMigrationVersion < 1 {
                         materialDesign = .liquidGlass
                         streetMigrationVersion = 1
                     }
-
-                    // Defensive re-hydration: in case the first render
-                    // happened before `@StateObject` had a chance to
-                    // run `AuthStore.bootstrap()` (e.g. when the
-                    // SwiftUI view is mounted in the same runloop
-                    // tick as the App init), re-read the persisted
-                    // account list from the Keychain here. This is
-                    // a single, cheap read and guarantees
-                    // `activeAccount` is populated before the
-                    // cookieProvider closure captures it.
-                    authStore.bootstrap()
 
                     // Anonymous buvid3 capture. `BilibiliAPIClient
                     // .generateMobileBuvid()` falls back to a
@@ -238,76 +184,10 @@ struct PaladalaApp: App {
                         }
                     }
 
-                    // VIP-status silent refresh on launch. The
-                    // login flow captures a one-shot snapshot of
-                    // `data.vip` at the time of sign-in; if the
-                    // user bought / renewed a 大会员 in the
-                    // web client afterwards, the persisted badge
-                    // would stay stale until the next login. Hit
-                    // `/x/web-interface/nav` once on launch and
-                    // overwrite the Keychain copy. The call is
-                    // best-effort — `refreshActiveAccountVip()`
-                    // swallows network errors and leaves the
-                    // cached badge alone. Off the SwiftUI render
-                    // path: the explicit `Task { … }` keeps the
-                    // `.onAppear` body non-blocking and stops a
-                    // slow nav endpoint from holding up the
-                    // first-paint sequence.
-                    Task { await authStore.refreshActiveAccountVip() }
-
-                    repository.apiClient.cookieProvider = { [weak authStore] in
-                        authStore?.activeAccount?.cookieHeader
+                    // Loopback is started on demand for fallback, sharing or live playback.
+                    Task.detached(priority: .utility) {
+                        await CDNManager.shared.ensureProbedOnLaunch()
                     }
-                    // The App API uses `buvid3` + `mid` to return a
-                    // personalised feed. The closure is re-evaluated on
-                    // every recommend call, so switching accounts in
-                    // `ProfileSettingsView` immediately takes effect.
-                    // `accessKey` is also plumbed through here so the
-                    // appkey+sign auth path on the comments endpoint
-                    // can pick it up without re-querying the account
-                    // store on every request.
-                    repository.apiClient.appConfigProvider = { [weak authStore] in
-                        guard let account = authStore?.activeAccount else { return nil }
-                        return BiliAppConfig(
-                            buvid3: account.buvid3,
-                            mid: account.mid,
-                            csrf: account.csrf,
-                            accessKey: account.accessKey
-                        )
-                    }
-                    // Hook the follow-notification BG-task handler.
-                    // The OS-level register was already done in
-                    // `init()` (it must run inside the launch
-                    // window); here we only wire the repository
-                    // and account mid.  Safe to call again on
-                    // account switch — `wireRepository` just
-                    // updates the stored handles.
-                    FollowNotificationService.shared.wireRepository(
-                        repository,
-                        accountMid: authStore.activeAccount?.mid ?? 0
-                    )
-                    // When the upstream API returns 401 the user is
-                    // effectively logged out (B站 rotates SESSDATA
-                    // every ~30 days). Pop the login sheet on the
-                    // first 401 of a burst — the API client latches
-                    // the failure so we only show the sheet once,
-                    // and `AuthStore.completeLogin` resets the latch
-                    // so the *next* session-expiry can re-fire.
-                    repository.onSessionExpired { [weak router, weak errorCenter] in
-                        _ = errorCenter?.record(
-                            BilibiliAPIError.sessionExpired,
-                            context: "authentication.sessionExpired"
-                        )
-                        router?.openLogin()
-                    }
-
-                    // iCloud preference mirror: idempotent bootstrap
-                    // that subscribes to remote-change notifications
-                    // and asks the system for an initial sync. The
-                    // store itself decides whether a real iCloud
-                    // account is signed in and exposes
-                    // `isAvailable` so the settings toggle can
-                    // render a hint when the user is not signed in.
                     ICloudSync.shared.bootstrap()
                 }
                 // Keep every account-scoped subsystem in sync on login,
@@ -334,6 +214,16 @@ struct PaladalaApp: App {
                     router.openLogin()
                 }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background, downloadGrace == nil {
+                let manager = DownloadManager.shared
+                guard manager.stateByBvid.values.contains(where: \.isDownloading) else { return }
+                downloadGrace = DownloadBackgroundGrace(states: manager.$stateByBvid)
+            } else if phase == .active {
+                downloadGrace?.finish()
+                downloadGrace = nil
+            }
+        }
         // **macOS (Catalyst) 播放控制菜單 + 鍵盤快捷鍵** —
         // on the Mac these become real menu-bar items; unmodified
         // keys (space/arrows) only reach the menu when no text
@@ -343,31 +233,6 @@ struct PaladalaApp: App {
         // same shortcuts.  Everything routes through the active
         // `MiniPlayerStore` controller, so the items disable
         // themselves when nothing is playing.
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
-                // Keep in-flight downloads alive for the system grace
-                // period — scene-based apps never call
-                // applicationDidEnterBackground on the delegate.
-                guard !DownloadManager.shared.stateByBvid.isEmpty else { return }
-                var token: UIBackgroundTaskIdentifier = .invalid
-                token = UIApplication.shared.beginBackgroundTask {
-                    UIApplication.shared.endBackgroundTask(token)
-                }
-                downloadGraceToken = token
-                // Release the grace as soon as the last download
-                // finishes instead of holding suspension off for
-                // the full window.
-                Task { @MainActor in
-                    while !DownloadManager.shared.stateByBvid.isEmpty {
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    }
-                    if downloadGraceToken != .invalid {
-                        UIApplication.shared.endBackgroundTask(downloadGraceToken)
-                        downloadGraceToken = .invalid
-                    }
-                }
-            }
-        }
         .commands {
             CommandMenu("播放控制") {
                 // Buffering counts as playing for the toggle:
@@ -376,7 +241,7 @@ struct PaladalaApp: App {
                 // treating that as "paused" would make the menu
                 // item call play() (a no-op) exactly when the user
                 // is trying to STOP the pending playback.
-                let activePlayback = miniPlayerStore.isPlaying || miniPlayerStore.isBuffering
+                let activePlayback = miniPlayerStore.isPlaybackActive
                 // Gate on a visible surface: the controller is
                 // retained (paused) after leaving the detail page
                 // so a round trip can resume — without this, Play
@@ -396,13 +261,13 @@ struct PaladalaApp: App {
                     miniPlayerStore.controller?.seek(by: -10)
                 }
                 .keyboardShortcut(.leftArrow, modifiers: [])
-                .disabled(miniPlayerStore.controller == nil || !surfaceVisible || !(miniPlayerStore.duration > 0))
+                .disabled(miniPlayerStore.controller == nil || !surfaceVisible || !miniPlayerStore.canSeek)
 
                 Button("前進 10 秒") {
                     miniPlayerStore.controller?.seek(by: 10)
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
-                .disabled(miniPlayerStore.controller == nil || !surfaceVisible || !(miniPlayerStore.duration > 0))
+                .disabled(miniPlayerStore.controller == nil || !surfaceVisible || !miniPlayerStore.canSeek)
 
                 Divider()
 
@@ -433,13 +298,39 @@ struct PaladalaApp: App {
                 .disabled(miniPlayerStore.controller == nil || !surfaceVisible)
             }
         }
+    }
+}
 
+/// One system grant per trip to the background. A failed row can stay in
+/// the UI indefinitely, so only actual transfers should keep the grant.
+@MainActor
+final class DownloadBackgroundGrace {
+    private var token: UIBackgroundTaskIdentifier = .invalid
+    private var observation: AnyCancellable?
+    private let end: (UIBackgroundTaskIdentifier) -> Void
+
+    init(
+        states: Published<[String: VideoDownloadState]>.Publisher,
+        begin: (@escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier = {
+            UIApplication.shared.beginBackgroundTask(withName: "Downloads", expirationHandler: $0)
+        },
+        end: @escaping (UIBackgroundTaskIdentifier) -> Void = { UIApplication.shared.endBackgroundTask($0) }
+    ) {
+        self.end = end
+        token = begin { [weak self] in self?.finish() }
+        guard token != .invalid else { return }
+        observation = states
+            .first { !$0.values.contains(where: \.isDownloading) }
+            .sink { [weak self] _ in self?.finish() }
     }
 
-    /// System chrome is left at UIKit defaults so navigation and
-    /// tab bars keep the platform material (Liquid Glass on
-    /// iOS 26+, system material below).
-    private static func configureStreetAppearance() {}
+    func finish() {
+        observation = nil
+        guard token != .invalid else { return }
+        let finished = token
+        token = .invalid
+        end(finished)
+    }
 }
 
 // MARK: - Logger
@@ -453,31 +344,12 @@ final class Logger: ObservableObject {
 
     private init() {}
 
-    /// `ISO8601DateFormatter` is expensive to instantiate
-    /// (CFDateFormatter + locale resolution under the hood)
-    /// and `Logger.log(...)` is on the launch hot path via
-    /// `bpLog`.  `ISO8601DateFormatter` is **not**
-    /// `Sendable` under Swift 6 (the underlying
-    /// `NSISO8601DateFormatter` carries an `NSDateFormatter`
-    /// sub-formatter that can be mutated), so we cannot
-    /// cache a single instance in a `static let` reachable
-    /// from any isolation domain.  Instead, build a fresh
-    /// formatter on every call from a stored
-    /// `formatOptions` bitmask.  The cost of constructing
-    /// an `ISO8601DateFormatter` (one CFDateFormatter + a
-    /// locale lookup) is dwarfed by the cost of the
-    /// surrounding `@Published` mutation in the launch
-    /// hot path, so this is not a regression.
-    private static let timestampFormatOptions: ISO8601DateFormatter.Options = [.withInternetDateTime]
-    private static func formatTimestamp(_ date: Date) -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = Self.timestampFormatOptions
-        return f.string(from: date)
-    }
+    // The logger and its formatter share main-actor isolation.
+    private let timestampFormatter = ISO8601DateFormatter()
 
     func log(_ message: String, file: String = #file, line: Int = #line) {
         let fileName = (file as NSString).lastPathComponent
-        let timestamp = Self.formatTimestamp(Date())
+        let timestamp = timestampFormatter.string(from: Date())
         let logEntry = "[\(timestamp)] [\(fileName):\(line)] \(message)"
 
         // `Logger` is @MainActor; the @Published mutation

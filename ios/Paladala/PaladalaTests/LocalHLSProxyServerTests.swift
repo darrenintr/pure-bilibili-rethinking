@@ -1,3 +1,4 @@
+import Synchronization
 import XCTest
 @testable import Paladala
 
@@ -77,6 +78,27 @@ final class LocalHLSProxyServerTests: XCTestCase {
         XCTAssertNotNil(state, "prewarm must install a listener on .shared")
         XCTAssertEqual(state, .ready,
                        "prewarm must wait for listener.ready, got \(String(describing: state))")
+    }
+
+    func test_cancelledLiveRequestDoesNotStartTheProxy() async {
+        let proxy = LocalHLSProxyServer(port: 0)
+        defer { proxy.stop() }
+        let stream = BiliLivePlayback(
+            roomID: 1, title: "test", hostName: "fixture",
+            hlsCandidates: [URL(string: "https://example.invalid/live.m3u8")!],
+            flvCandidates: [], referer: URL(string: "https://example.invalid/")!
+        )
+        let request = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await proxy.serveLive(playback: stream)
+        }
+        do {
+            _ = try await request.value
+            XCTFail("A discarded live request must not install a new stream")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertNil(proxy.baseURL)
     }
 
     func test_listenerRestartKeepsTheNewURLAfterOldCancellation() async throws {
@@ -182,6 +204,47 @@ final class LocalHLSProxyServerTests: XCTestCase {
         )
 
         XCTAssertEqual(ordered, [backup1, backup2, primary])
+    }
+
+    func test_SIDXPreparationUsesHealthyBackupWhenPrimaryStallsAfterProbe() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "playback-video", withExtension: "m4s"))
+        let data = try Data(contentsOf: fixture)
+        let primarySIDXRequests = Mutex(0)
+        let primary = try RangeFixtureServer(data: data) { range in
+            guard range.lowerBound == 777 else { return 0 }
+            primarySIDXRequests.withLock { $0 += 1 }
+            return 12
+        }
+        defer { primary.stop() }
+        let backup = try RangeFixtureServer(data: data) { range in
+            range == 0..<1 ? 0.25 : 0
+        }
+        defer { backup.stop() }
+        for _ in 0..<100 {
+            if primary.port != nil, backup.port != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let primaryURL = URL(string: "http://127.0.0.1:\(try XCTUnwrap(primary.port))/video.m4s")!
+        let backupURL = URL(string: "http://127.0.0.1:\(try XCTUnwrap(backup.port))/video.m4s")!
+        let track = BiliDashSource.Track(
+            baseURL: primaryURL, backupURLs: [backupURL], codecs: "avc1.4D400A", bandwidth: 500_000,
+            mimeType: "video/mp4", initializationRange: .init(offset: 0, length: 777),
+            indexRange: .init(offset: 777, length: 88), mediaStartOffset: 865,
+            totalDuration: 4, width: 160, height: 90, qualityId: nil
+        )
+        let playback = BiliPlayback(
+            dash: BiliDashSource(video: track, audio: nil), fallbackURL: nil,
+            referer: URL(string: "https://www.bilibili.com/")!
+        )
+        let proxy = LocalHLSProxyServer(port: 0)
+        defer { proxy.stop() }
+        let start = ContinuousClock.now
+        let playlist = try await proxy.serve(playback: playback)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(5))
+        XCTAssertEqual(primarySIDXRequests.withLock { $0 }, 1)
+        XCTAssertEqual(proxy.activeUpstreamForTest(for: track), backupURL)
+        let (_, response) = try await URLSession.shared.data(from: playlist)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
     }
 
     func test_resolveSegmentationMode_unavailableDoesNotLock() {

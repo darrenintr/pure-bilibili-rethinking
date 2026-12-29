@@ -123,6 +123,116 @@ struct PluginsSettingsView: View {
     }
 }
 
+struct BTRSettingsView: View {
+    private enum ConnectionMode: Hashable {
+        case automatic
+        case manual
+    }
+
+    private static let projectURL = URL(string: "https://github.com/MrTangLuyao/Bilibili-thread-ripper")!
+
+    @AppStorage(BTRSettings.enabledKey) private var isEnabled = true
+    @AppStorage(BTRSettings.threadsKey) private var threads = 0
+    @AppStorage(BTRSettings.lastManualKey) private var lastManualCount = 4
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("啟用多連線加速", isOn: $isEnabled)
+            } footer: {
+                Text("將較大的影片片段分塊，透過多條連線同時下載。直播和離線播放不受影響。")
+            }
+
+            Section {
+                Picker("連線模式", selection: connectionMode) {
+                    Text("自動").tag(ConnectionMode.automatic)
+                    Text("手動").tag(ConnectionMode.manual)
+                }
+
+                if threads != 0 {
+                    Picker("每個片段的連線上限", selection: manualCount) {
+                        ForEach(BTRSettings.manualRange, id: \.self) { count in
+                            Text("\(count) 條").tag(count)
+                        }
+                    }
+                }
+            } footer: {
+                if threads == 0 {
+                    Text("優先直連。播放持續卡頓或直連失敗時，BTR 會接手，依片段大小和載入速度調整連線數。")
+                } else {
+                    Text("下次播放時套用。選擇 2 至 8 條可直接啟用並行下載。小片段會使用較少連線，選擇 1 條則不分塊。")
+                }
+            }
+            .disabled(!isEnabled)
+
+            Section("開源授權") {
+                NavigationLink("檢視 MIT 授權全文") {
+                    BTRLicenseView()
+                }
+
+                Link(destination: Self.projectURL) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Bilibili-thread-ripper")
+                            Text("MrTangLuyao 與所有貢獻者 · MIT 授權")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityHint("在瀏覽器開啟 GitHub 專案")
+            }
+        }
+        .paladalaListChrome()
+        .navigationTitle("BTR 多連線加速")
+    }
+
+    private var connectionMode: Binding<ConnectionMode> {
+        Binding {
+            threads == 0 ? .automatic : .manual
+        } set: { mode in
+            switch mode {
+            case .automatic:
+                if threads != 0 {
+                    lastManualCount = BTRSettings.clampedManualCount(threads)
+                }
+                threads = 0
+            case .manual:
+                if threads == 0 {
+                    threads = BTRSettings.clampedManualCount(lastManualCount)
+                }
+            }
+        }
+    }
+
+    private var manualCount: Binding<Int> {
+        Binding {
+            BTRSettings.clampedManualCount(threads)
+        } set: { count in
+            threads = count
+            lastManualCount = count
+        }
+    }
+}
+
+private struct BTRLicenseView: View {
+    private let licenseText = Bundle.main.url(forResource: "BTR-LICENSE", withExtension: nil)
+        .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+
+    var body: some View {
+        ScrollView {
+            Text(licenseText ?? "無法載入授權全文。")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+                .padding()
+        }
+        .navigationTitle("MIT 授權")
+    }
+}
+
 private struct PluginRowView: View {
     let plugin: Plugin
     let onToggle: (Bool) -> Void

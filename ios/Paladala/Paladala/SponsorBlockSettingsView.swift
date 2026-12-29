@@ -20,9 +20,7 @@ struct SponsorBlockSettingsView: View {
                 advancedSection
             }
         }
-        .scrollContentBackground(.hidden)
-        .listStyle(.plain)
-        .background(PaladalaTheme.canvas)
+        .paladalaListChrome()
         .navigationTitle("攔截恰飯")
         .sheet(isPresented: $showSubmitReport) { submitReportSheet }
     }
@@ -146,17 +144,8 @@ struct SponsorBlockSettingsView: View {
                     .font(.subheadline)
                 Spacer()
                 TextField("伺服器地址", text: $manager.config.serverURL)
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .textFieldStyle(.plain)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 36)
-                    .overlay {
-                        Rectangle()
-                            .strokeBorder(
-                                PaladalaTheme.ink,
-                                lineWidth: PaladalaTheme.hairlineWidth
-                            )
-                    }
+                    .font(.subheadline)
+                    .textFieldStyle(.roundedBorder)
                     .multilineTextAlignment(.trailing)
                     .foregroundStyle(.secondary)
                     .autocapitalization(.none)
@@ -178,25 +167,9 @@ struct SponsorBlockSettingsView: View {
                     TextField("開始時間（秒）", text: $reportStartTime)
                         .keyboardType(.decimalPad)
                         .textFieldStyle(.plain)
-                        .padding(10)
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(
-                                    PaladalaTheme.ink,
-                                    lineWidth: PaladalaTheme.borderWidth
-                                )
-                        }
                     TextField("結束時間（秒）", text: $reportEndTime)
                         .keyboardType(.decimalPad)
                         .textFieldStyle(.plain)
-                        .padding(10)
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(
-                                    PaladalaTheme.ink,
-                                    lineWidth: PaladalaTheme.borderWidth
-                                )
-                        }
                 } header: {
                     Label("時間範圍", systemImage: "timer")
                 } footer: {

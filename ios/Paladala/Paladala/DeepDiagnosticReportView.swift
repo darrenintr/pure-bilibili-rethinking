@@ -109,9 +109,7 @@ struct DeepDiagnosticReportView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .scrollContentBackground(.hidden)
-        .listStyle(.plain)
-        .background(PaladalaTheme.canvas)
+        .paladalaListChrome()
         .navigationTitle("深度診斷報告")
         .navigationBarTitleDisplayMode(.inline)
         .overlay(alignment: .bottom) {
@@ -128,9 +126,6 @@ struct DeepDiagnosticReportView: View {
                         )
                         .fill(Color.black.opacity(0.78))
                     )
-                    .overlay {
-                        Rectangle().strokeBorder(.white, lineWidth: 1)
-                    }
                     .padding(.bottom, 24)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -181,8 +176,8 @@ struct DeepDiagnosticReportView: View {
     private func summaryRow(icon: String, title: String, value: String) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.title3.weight(.black))
-                .foregroundStyle(PaladalaTheme.ink)
+                .font(.title3)
+                .foregroundStyle(.tint)
                 .frame(width: 28)
             Text(title)
                 .font(PaladalaTheme.FontRole.cardTitle)
@@ -194,7 +189,7 @@ struct DeepDiagnosticReportView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .paladalaStreetPanel(fill: PaladalaTheme.paper)
+        .paladalaCardSurface(.liquidGlass)
     }
 
     // MARK: - actions

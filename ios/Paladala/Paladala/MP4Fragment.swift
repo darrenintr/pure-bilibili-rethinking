@@ -78,6 +78,9 @@ struct TrackSegmentIndex: Hashable {
     /// sidx is well-formed; the discrepancy is the "tolerance"
     /// the user called out in the acceptance criteria.
     let totalDuration: Double
+    /// When known, pin all CDN ranges to the size of the file whose SIDX
+    /// was validated, even if a different mirror serves a later chunk.
+    var upstreamFileSize: Int64? = nil
 
     /// Largest single fragment duration. `EXT-X-TARGETDURATION`
     /// must be `ceil` of this so AVPlayer can plan its buffer.

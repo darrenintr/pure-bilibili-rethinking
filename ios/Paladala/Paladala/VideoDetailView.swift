@@ -2,15 +2,292 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Signal extracted from the comment-list `ScrollView`'s geometry.
-/// The auto-load trigger cares about two facts: has the user scrolled
-/// at all, and are they within a viewport-height of the bottom.
-/// Encoding both into an `Equatable` value lets
-/// `onScrollGeometryChange` fire the action only when the answer
-/// changes, which is cheaper than reacting to every pixel of scroll.
-private struct CommentScrollSignal: Equatable {
-    let hasScrolled: Bool
-    let isNearBottom: Bool
+/// The available scene controls windowed iPad, Split View and Catalyst
+/// sizing. AVKit keeps the image aspect-fit inside
+/// the full-width transport so even vertical media has usable controls.
+struct VideoDetailLayout {
+    let columnWidth: CGFloat
+    let playerHeight: CGFloat
+    let panelWidth: CGFloat
+    let showsInfoBelowPlayer: Bool
+
+    init(viewport: CGSize, aspectRatio: CGFloat, regularWidth: Bool) {
+        let width = max(0, viewport.width)
+        let height = max(0, viewport.height)
+        let aspect = aspectRatio.isFinite && aspectRatio > 0 ? aspectRatio : 16.0 / 9
+        let wide = regularWidth && width >= 900
+        let landscape = width >= 640 && width >= height * 1.45
+        // Portrait media needs less horizontal room. Give that space to
+        // the list while keeping the native transport usable in small windows.
+        let portraitWeight = min(1, max(0, (16.0 / 9 - aspect) / (16.0 / 9 - 9.0 / 16)))
+        let sidebar = (width * (0.36 + 0.08 * portraitWeight)).rounded()
+        panelWidth = wide || landscape ? min(480, max(300, sidebar)) : 0
+        columnWidth = width - panelWidth
+        showsInfoBelowPlayer = panelWidth > 0 && height >= 520
+        let naturalHeight = columnWidth / aspect
+        if panelWidth == 0 {
+            // Keep room for the tabs and a readable portion of the list,
+            // including when the software keyboard shortens the window.
+            playerHeight = min(naturalHeight, height * 0.56, max(height * 0.3, height - 212))
+        } else if showsInfoBelowPlayer {
+            playerHeight = min(naturalHeight, height * 0.74)
+        } else {
+            // A short landscape window puts all secondary content beside playback.
+            playerHeight = height
+        }
+    }
+}
+
+private enum DetailSection: Hashable {
+    case info, comments, recommendations
+}
+
+private struct DetailSectionBar: View {
+    let includesInfo: Bool
+    let selection: DetailSection
+    let select: (DetailSection) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var underline
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if includesInfo { tab(.info, "簡介", id: "videoDetail.info") }
+            tab(.comments, "評論", id: "videoDetail.comments")
+            tab(.recommendations, "推薦影片", id: "videoDetail.recommendations")
+        }
+        .frame(maxWidth: 540)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selection)
+        .padding(.bottom, PaladalaTheme.Spacing.s)
+    }
+
+    private func tab(_ section: DetailSection, _ title: LocalizedStringKey, id: String) -> some View {
+        let active = selection == section
+        return Button {
+            guard !active else { return }
+            Haptics.selection()
+            select(section)
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? Color.primary : Color.secondary)
+                .frame(minHeight: 44)
+                .overlay(alignment: .bottom) {
+                    if active {
+                        Rectangle()
+                            .fill(Color.accentColor)
+                            .frame(height: 3)
+                            .matchedGeometryEffect(id: "selection", in: underline)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// The stats share a single baseline. Only the four actions are buttons.
+/// Keep every value readable when Split View or Dynamic Type limits space.
+private struct VideoStatisticsBar: View {
+    @ObservedObject var model: VideoDetailViewModel
+    let repository: PaladalaRepository
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var router: AppRouter
+    @State private var liked: Bool?
+    @State private var updatingLike = false
+    @State private var saving = false
+    @State private var saved = false
+    @State private var folders: [FavoriteFolderSummary] = []
+    @State private var pickingFolder = false
+    @State private var failure: String?
+
+    private var video: BiliVideo { model.detail }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row
+            ScrollView(.horizontal, showsIndicators: false) {
+                row.fixedSize(horizontal: true, vertical: false)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        }
+        .accessibilityIdentifier("videoDetail.statistics")
+        .task(id: auth.activeAccount?.mid) {
+            liked = nil
+            saved = false
+            guard auth.isLoggedIn else { return }
+            let initial = try? await repository.isVideoLiked(video: video)
+            guard !Task.isCancelled, !updatingLike, liked == nil else { return }
+            liked = initial
+        }
+        .alert("操作失敗", isPresented: Binding(
+            get: { failure != nil }, set: { if !$0 { failure = nil } }
+        )) {
+            Button(L10n.common.done, role: .cancel) {}
+        } message: {
+            Text(failure ?? "")
+        }
+        .overlay {
+            if let toast = model.coinToast {
+                CoinToastBanner(text: toast)
+                    .allowsHitTesting(false)
+                    .task(id: toast) {
+                        do { try await Task.sleep(for: .milliseconds(1800)) } catch { return }
+                        model.clearCoinToast()
+                    }
+            }
+        }
+        .onChange(of: auth.activeAccount?.mid) { _, _ in
+            pickingFolder = false
+            folders.removeAll()
+        }
+    }
+
+    private var row: some View {
+        HStack(spacing: 0) {
+            metric("播放", "play.fill", video.viewCount.compactCount)
+            Spacer(minLength: 16)
+            metric("彈幕", "text.bubble", video.danmakuCount.compactCount)
+            Spacer(minLength: 16)
+            metric("評論", "bubble.left.and.bubble.right", video.replyCount.compactCount)
+            Spacer(minLength: 16)
+            metric("時長", "clock", video.duration.mmss)
+            Spacer(minLength: 16)
+            Divider().frame(height: 18)
+            Spacer(minLength: 16)
+            Button(action: toggleLike) {
+                metric(liked == true ? "取消按讚" : "按讚", liked == true ? "hand.thumbsup.fill" : "hand.thumbsup",
+                       video.likeCount.compactCount, active: liked == true, action: true)
+            }
+            .disabled(updatingLike)
+            .accessibilityIdentifier("videoDetail.like")
+            Spacer(minLength: 16)
+            coinButton
+            Spacer(minLength: 16)
+            favoriteButton
+            if let url = video.shareURL {
+                Spacer(minLength: 16)
+                ShareLink(item: url, subject: Text(video.title)) {
+                    metric("分享", "square.and.arrow.up", video.shareCount?.compactCount, action: true)
+                }
+            } else if let count = video.shareCount {
+                Spacer(minLength: 16)
+                metric("分享", "square.and.arrow.up", count.compactCount)
+            }
+        }
+        .buttonStyle(.plain)
+        .menuStyle(.button)
+    }
+
+    private func metric(_ name: String, _ symbol: String, _ value: String?,
+                        active: Bool = false, action: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                .font(action ? .body : .footnote)
+            Text(value ?? name)
+                .font(.subheadline.weight(action ? .medium : .regular))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+        }
+        .foregroundStyle(active ? Color.accentColor : (action ? .primary : .secondary))
+        .fixedSize()
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(value ?? "")
+    }
+
+    private var coinButton: some View {
+        Menu {
+            if auth.isLoggedIn {
+                if model.coinGiven < 2 {
+                    ForEach(1...(2 - model.coinGiven), id: \.self) { amount in
+                        Button("投 \(amount) 枚硬幣") {
+                            Haptics.tap()
+                            Task { await model.giveCoins(multiply: amount, repository: repository) }
+                        }
+                    }
+                }
+                if model.coinGiven > 0 { Text("已投 \(model.coinGiven) 枚") }
+            } else {
+                Button("登入後投幣") { router.openLogin() }
+            }
+        } label: {
+            metric("投幣", model.coinGiven > 0 ? "b.circle.fill" : "b.circle",
+                   video.coinCount.map { ($0 + model.coinGiven).compactCount },
+                   active: model.coinGiven > 0, action: true)
+        }
+        .disabled(model.coinInFlight)
+        .accessibilityIdentifier("videoDetail.coin")
+    }
+
+    private var favoriteButton: some View {
+        Button(action: chooseFolder) {
+            metric("收藏", saved ? "star.fill" : "star", video.favoriteCount?.compactCount,
+                   active: saved, action: true)
+        }
+        .disabled(saving)
+        .accessibilityIdentifier("videoDetail.favorite")
+        .confirmationDialog("加入收藏夾", isPresented: $pickingFolder, titleVisibility: .visible) {
+            ForEach(folders) { folder in
+                Button(folder.title) { save(to: folder) }
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func toggleLike() {
+        guard let mid = auth.activeAccount?.mid else { router.openLogin(); return }
+        guard !updatingLike else { return }
+        updatingLike = true
+        Task {
+            defer { updatingLike = false }
+            do {
+                let previous: Bool
+                if let liked { previous = liked }
+                else { previous = try await repository.isVideoLiked(video: video) }
+                guard mid == auth.activeAccount?.mid else { return }
+                try await repository.likeVideo(video: video, action: previous ? 2 : 1)
+                guard mid == auth.activeAccount?.mid else { return }
+                liked = !previous
+                model.detail.likeCount = max(0, video.likeCount + (previous ? -1 : 1))
+                Haptics.selection()
+            } catch { failure = error.localizedDescription }
+        }
+    }
+
+    private func chooseFolder() {
+        guard let mid = auth.activeAccount?.mid else { router.openLogin(); return }
+        guard !saving else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                let result = try await repository.favoriteFolders(mid: mid)
+                guard mid == auth.activeAccount?.mid else { return }
+                guard !result.isEmpty else { failure = "目前沒有可用的收藏夾"; return }
+                folders = result
+                pickingFolder = true
+            } catch { failure = error.localizedDescription }
+        }
+    }
+
+    private func save(to folder: FavoriteFolderSummary) {
+        guard !saving, let mid = auth.activeAccount?.mid else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await repository.addToFavorites(video: video, folderID: folder.id)
+                guard mid == auth.activeAccount?.mid else { return }
+                saved = true
+                Haptics.success()
+            } catch { failure = error.localizedDescription }
+        }
+    }
 }
 
 private struct LANShareItem: Identifiable {
@@ -139,7 +416,6 @@ struct VideoDetailView: View {
     @StateObject private var model: VideoDetailViewModel
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var miniPlayerStore: MiniPlayerStore
-    @EnvironmentObject private var authStore: AuthStore
     /// Plugin manager is observed here so the toolbar's
     /// "plugin pinning this video's CDN" indicator flips
     /// in real time when the user toggles a plugin in
@@ -147,54 +423,27 @@ struct VideoDetailView: View {
     /// (singleton), so the only "dependency injection" is
     /// the read.
     @ObservedObject private var pluginManager = PluginManager.shared
-    @State private var isFullscreenPresented = false
-    @State private var fullscreenTransitionUntil: Date = .distantPast
-    @State private var lastFullscreenDismissedAt: Date = .distantPast
-    /// Player height as a fraction of the available height. 1.0
-    /// means the player takes its full rest size (~55% of the
-    /// screen, preserving the 16:9 letterbox). 0.5 means the
-    /// player is shrunken to exactly 50% of the screen, giving
-    /// the comments the other half. We interpolate between the
-    /// two based on the inner `ScrollView`'s content offset —
-    /// scrolling down shrinks the player, scrolling back up
-    /// grows it.
-    @State private var playerScale: CGFloat = 1.0
+    @State private var inlineID = UUID()
+    @State private var loadRevision = 0
     @AppStorage("paladala.playbackRate") private var playbackRate: Double = 1.0
-    /// User-controlled player size multiplier, dragged in via the
-    /// bottom-right resize grip and remembered across launches.
-    @AppStorage("paladala.playerSizeBias") private var playerSizeBias: Double = 1.0
-    @State private var playerSizeBiasDragStart: Double? = nil
-    // Transient bias while the corner grip is being dragged.
-    // Writing `@AppStorage` (UserDefaults) on every gesture event
-    // broadcast a change notification app-wide each frame and
-    // re-rendered the whole detail page mid-drag — the visible
-    // stutter the user reported. During the drag we mutate this
-    // plain `@State` instead (cheap, localised invalidation) and
-    // commit to storage once, on release.
-    @State private var playerSizeBiasLive: Double? = nil
-    private var effectivePlayerSizeBias: Double {
-        // On macOS the window itself resizes freely and the
-        // drag grip is hidden — applying a persisted iOS bias
-        // here would zoom the player with no way to undo it.
-        #if targetEnvironment(macCatalyst)
-        return 1.0
-        #else
-        return playerSizeBiasLive ?? playerSizeBias
-        #endif
+    @AppStorage("paladala.autoPlayNext") private var autoPlayNext = false
+    @State private var presentationSize: CGSize = .zero
+    @State private var selectedSection: DetailSection?
+    @State private var showsFullDescription = false
+    @State private var newCommentText = ""
+    @State private var isSubmittingComment = false
+
+    private var videoAspectRatio: CGFloat {
+        if presentationSize.width > 0, presentationSize.height > 0 {
+            return presentationSize.width / presentationSize.height
+        }
+        if let track = model.playback?.dash?.video,
+           let width = track.width, let height = track.height, width > 0, height > 0 {
+            return CGFloat(width) / CGFloat(height)
+        }
+        return 16.0 / 9
     }
 
-    /// Height÷width of the actual video stream (e.g. 16/9 for
-    /// landscape, 16/9 flipped for vertical video). Falls back
-    /// to 9:16 landscape ratio while the manifest is loading.
-    /// Using the real aspect stops vertical videos letterboxing
-    /// inside a hard-coded 16:9 box.
-    private var playerAspectHeightOverWidth: CGFloat {
-        if let track = model.playback?.dash?.video,
-           let w = track.width, let h = track.height, w > 0 {
-            return CGFloat(h) / CGFloat(w)
-        }
-        return 9.0 / 16.0
-    }
     /// User's preferred comment sort, persisted across launches. The
     /// view writes through to the model and to the underlying fetch
     /// whenever the user toggles the picker.
@@ -218,10 +467,6 @@ struct VideoDetailView: View {
     /// still loads in the background so enabling subtitles during
     /// playback is instant when the upstream publishes one.
     @AppStorage("paladala.subtitleEnabled") private var storedSubtitleEnabled = true
-    /// When true the player takes 80% of the screen and comments
-    /// take 20%, giving a more immersive video-watching experience.
-    /// Toggled by the "immersive" button in the nav bar.
-    @State private var isImmersiveMode = false
     @State private var isPreparingLANShare = false
     @State private var lanShareItem: LANShareItem?
     @State private var lanShareError: String?
@@ -255,10 +500,7 @@ struct VideoDetailView: View {
     @State private var nextUpCountdown: Int = 5
     @State private var nextUpCountdownTask: Task<Void, Never>?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    /// iPad split-view right panel: 0 = 推薦影片, 1 = 評論.
-    /// Segmented control at the top of the side column switches
-    /// between the two, YouTube/Apple TV+ style.
-    @State private var sidePanelSelection = 0
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// PR-4 (M3): the saved-time-confirmation sheet.  Nil until
     /// the user has progress > 30 s for this bvid.  When set,
     /// a sheet offers "继续观看 MM:SS" or "重新播放".  Auto-dismisses
@@ -293,80 +535,46 @@ struct VideoDetailView: View {
     /// stays continuous across the inline ↔ fullscreen transition
     /// AND across the mini-player transition.
     private var playerController: PlayerController? {
-        miniPlayerStore.controller
+        miniPlayerStore.controller(for: model.playbackVideo)
     }
 
     var body: some View {
         GeometryReader { geo in
-            let totalH = geo.size.height
-            // The reference surface is a full-width 16:9 editorial block.
-            // Immersive mode remains available, but the default no longer
-            // consumes over half of a portrait screen before metadata appears.
-            // Portrait streams can otherwise fill the entire
-            // viewport (9:16 vertical video ≈ 1.78× width), leaving
-            // no visible detail content below the fold. Cap the
-            // player at 60% of the viewport height — controls and
-            // comments stay discoverable without scrolling blind.
-            let mediaHeight = min(geo.size.width * playerAspectHeightOverWidth, geo.size.height * 0.6)
-            let maxPlayerHeight = isImmersiveMode ? totalH * 0.8 : mediaHeight
-            let minPlayerHeight = isImmersiveMode
-                ? totalH * 0.9
-                : max(150, mediaHeight * 0.82)
-            let playerHeight = (maxPlayerHeight
-                + (minPlayerHeight - maxPlayerHeight) * (1.0 - playerScale))
-                * effectivePlayerSizeBias
-
-            if horizontalSizeClass == .regular && geo.size.width >= 900 {
-                // iPad / large-width split: player + metadata on the
-                // left, a fixed-width panel on the right combining
-                // 推薦影片 and 評論 behind a segmented switcher —
-                // the YouTube / Apple TV+ detail-page idiom.
-                iPadSplitBody(geo: geo, playerHeight: playerHeight)
-            } else {
-            VStack(spacing: 0) {
-                playerSurface
-                    .frame(width: min(geo.size.width, playerHeight / playerAspectHeightOverWidth),
-                           height: playerHeight)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-                    // Late-bind the sleep timer to the active
-                    // controller so the fade-out has somewhere to
-                    // drive. `MiniPlayerStore` produces the
-                    // controller asynchronously after the first
-                    // play() call, so `onAppear` alone isn't
-                    // enough — `onChange` picks up later swaps.
-                    .onAppear { sleepTimer.setController(playerController) }
-                    .onDisappear { sleepTimer.setController(nil) }
-                    // Track identity via `ObjectIdentifier`
-                    // because `PlayerController` isn't
-                    // `Equatable`, so `onChange(of:)` cannot
-                    // match.  Two crossings of `.onChange` —
-                    // nil-to-instance and instance-to-instance
-                    // — both flip the identifier.
-                    .onChange(of: playerController.map(ObjectIdentifier.init)) { _, _ in
-                        sleepTimer.setController(playerController)
-                    }
-                    // YouTube-style "next up" overlay sits over
-                    // the player surface only — never over the
-                    // comments. The overlay is empty by default
-                    // and renders only while `isShowingNextUp` is
-                    // true. Tap targets on the overlay
-                    // ("立即播放" / "取消") take priority; the
-                    // surface's tap-to-wake gestures below the
-                    // overlay do not fire.
-                    .overlay {
-                        if isShowingNextUp {
-                            nextUpOverlay
+            let layout = VideoDetailLayout(
+                viewport: geo.size, aspectRatio: videoAspectRatio,
+                regularWidth: horizontalSizeClass == .regular
+            )
+            // Never reparent the AVKit controller when the window changes shape.
+            HStack(alignment: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    playerSurface
+                        .frame(width: layout.columnWidth, height: layout.playerHeight)
+                        .clipped()
+                        .onAppear { sleepTimer.setController(playerController) }
+                        .onDisappear { sleepTimer.setController(nil) }
+                        .onChange(of: playerController.map(ObjectIdentifier.init)) { _, _ in
+                            sleepTimer.setController(playerController)
                         }
+                        .overlay {
+                            if isShowingNextUp { nextUpOverlay }
+                        }
+                    if layout.showsInfoBelowPlayer {
+                        sectionScrollView(.info, belowPlayer: true)
+                    } else if layout.panelWidth == 0 {
+                        detailPanel(includesInfo: true)
                     }
-
-                commentsScrollView
-            }
+                }
+                .frame(width: layout.columnWidth)
+                if layout.panelWidth > 0 {
+                    detailPanel(includesInfo: !layout.showsInfoBelowPlayer)
+                        .frame(width: layout.panelWidth)
+                }
             }
         }
-        .background(Color.clear)
+        .paladalaBackdrop()
         .navigationTitle(model.detail.ownerName)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(verticalSizeClass == .compact ? .hidden : .automatic, for: .tabBar)
         .toolbar {
             // Plugin-status badge in the leading slot. The
             // icon is hidden when no plugin is pinning this
@@ -435,19 +643,6 @@ struct VideoDetailView: View {
                     .accessibilityLabel(L10n.common.share)
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Haptics.selection()
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        isImmersiveMode.toggle()
-                    }
-                } label: {
-                    Image(systemName: isImmersiveMode ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(isImmersiveMode ? PaladalaTheme.biliPink : .primary)
-                }
-                .accessibilityLabel(isImmersiveMode ? "Exit immersive mode" : "Enter immersive mode")
-            }
         }
         .modifier(VideoDetailToolbarGlassModifier(materialDesign: materialDesign))
         .sheet(item: $lanShareItem) { item in
@@ -503,7 +698,7 @@ struct VideoDetailView: View {
                 onUpgrade: openVipUpgradePage
             )
         )
-        .task {
+        .task(id: loadRevision) {
             // Hydrate the model from the persisted sort before the
             // first fetch — otherwise the in-memory `commentSort`
             // would always be `.hot` on a fresh mount and the user
@@ -529,21 +724,7 @@ struct VideoDetailView: View {
             if model.subtitleEnabled != storedSubtitleEnabled {
                 model.subtitleEnabled = storedSubtitleEnabled
             }
-            await model.load(repository: repository)
-            // PR-4 (M3): after load, surface the saved-time
-            // confirmation sheet so the user can either continue
-            // from where they left off or restart.  Gated > 30 s
-            // of progress so trivial re-opens (skipped a tab,
-            // came back) don't pepper the user.
-            if !didPromptResume {
-                didPromptResume = true
-                if let saved = PlayProgressStore.shared.lastProgress(for: model.detail.bvid),
-                   saved.currentTime > 30,
-                   let duration = playerController?.duration, duration > 0,
-                   saved.currentTime < duration - 30 {
-                    resumePromptSeconds = saved.currentTime
-                }
-            }
+            await model.load(repository: repository, playbackStore: miniPlayerStore)
         }
         .modifier(ResumePromptSheetModifier(
             seconds: $resumePromptSeconds,
@@ -562,95 +743,31 @@ struct VideoDetailView: View {
                 resumePromptSeconds = nil
             }
         ))
-        // `initial: true` is REQUIRED for the offline (cached
-        // video) path.  When `localRecord` is set, the model
-        // already has a non-nil `playback` at construction time
-        // (set in `VideoDetailViewModel.init` from the saved
-        // `DownloadRecord.dash`); `model.load(...)` then
-        // short-circuits because the local context already
-        // covers playback.  In that case `model.playback`
-        // transitions *zero times* after the view first appears,
-        // so the plain `.onChange` would never fire and
-        // `miniPlayerStore.bind(...)` would never run — leaving
-        // `controller == nil`, the `PlayerView` branch never
-        // entered, and the user staring at the CoverImage
-        // fallback.  `initial: true` (iOS 17+) fires once on
-        // first appear so the offline case is wired the same as
-        // the online case.
+        // The initial callback handles local playback and reattaches
+        // retained sessions after returning from a child route.
         .onChange(of: model.playback, initial: true) { _, playback in
-            // Hand the new playback off to the store. The store's
-            // `bind(...)` is idempotent — if the same video is
-            // already playing in the mini-player, the call is a
-            // no-op and the player keeps running across the
-            // mini-player → inline re-mount.
             guard let playback else { return }
-            miniPlayerStore.bind(video: model.detail, playback: playback, repository: repository)
-        }
-        // Re-bind on every appearance so that returning from a
-        // navigation-push sub-page (UP profile, replies) hides the
-        // mini-player that `onDisappear` surfaced during the push.
-        // `bind` is idempotent for the same video — it won't
-        // restart playback or re-report `progress=0`.
-        .onAppear {
-            guard let playback = model.playback else { return }
-            miniPlayerStore.bind(video: model.detail, playback: playback, repository: repository)
+            // Read saved progress before the new AVPlayer's first tick
+            // writes zero. An attached session already owns its playhead.
+            if !didPromptResume {
+                didPromptResume = true
+                let duration = playback.dash?.video.totalDuration ?? Double(model.playbackVideo.duration)
+                let saved = PlayProgressStore.shared.lastProgress(for: model.detail.bvid)?.currentTime
+                let seconds = saved ?? playback.resumeTime
+                if playerController == nil, seconds > 30, seconds < duration - 30 {
+                    resumePromptSeconds = seconds
+                }
+            }
+            miniPlayerStore.bind(
+                video: model.playbackVideo, playback: playback, repository: repository,
+                owner: inlineID, preferredRate: Float(playbackRate)
+            )
         }
         .onDisappear {
-            // Suppress teardown during the iPad fullscreen quirk
-            // (entering/leaving `.fullScreenCover` fires
-            // `onDisappear` on the parent view). The grace window
-            // also suppresses `detachInline` so the player does not
-            // get re-bound mid-cover-dismissal.
-            let now = Date()
-            let isInsideFullscreenDismissGrace = now.timeIntervalSince(lastFullscreenDismissedAt) < 3
-            let isNativeFullscreen = playerController?.isNativeFullscreenActive ?? false
-            guard !isFullscreenPresented, !isNativeFullscreen, now >= fullscreenTransitionUntil, !isInsideFullscreenDismissGrace else {
-                diagLog(.fullscreen, "onDisappear suppressed during fullscreen transition", details: [
-                    "isPresented": isFullscreenPresented,
-                    "nativeFullscreen": isNativeFullscreen,
-                    "until": fullscreenTransitionUntil.timeIntervalSince1970,
-                    "lastDismissedAt": lastFullscreenDismissedAt.timeIntervalSince1970,
-                    "insideDismissGrace": isInsideFullscreenDismissGrace
-                ])
-                return
-            }
-
-            // Switch the inline player off; the store keeps the
-            // AVPlayer running and flips `isShowingMiniPlayer` to
-            // true so the overlay surfaces.
-            diagLog(.playback, "VideoDetailView.onDisappear: detachInline")
-            miniPlayerStore.detachInline()
-            model.teardown()
-        }
-        .fullScreenCover(isPresented: $isFullscreenPresented) {
-            if let playback = model.playback, let controller = playerController {
-                FullscreenPlayerView(
-                    video: model.detail,
-                    playback: playback,
-                    repository: repository,
-                    subtitleTrack: model.subtitleEnabled ? model.subtitleTrack : nil,
-                    danmakuItems: model.danmakuEnabled ? model.danmakuItems : [],
-                    controller: controller,
-                    sleepTimer: sleepTimer
-                )
-            }
-        }
-        .onChange(of: isFullscreenPresented) { _, newValue in
-            NSLog("[Paladala][fullscreen] isFullscreenPresented -> %d", newValue ? 1 : 0)
-            // The grace-window timestamps defend against the
-            // iPad quirk where `.fullScreenCover` fires
-            // `onDisappear` on the parent view.  AVKit now
-            // owns the player layer (no manual layer swap), so
-            // this is the only remaining piece of the
-            // transition dance.  When fullscreen dismisses we
-            // suppress teardown for ~1s so the parent view's
-            // `onDisappear` does not kill the controller while
-            // the cover is animating away.
-            fullscreenTransitionUntil = Date().addingTimeInterval(1)
-            if !newValue {
-                lastFullscreenDismissedAt = Date()
-            }
-            diagLog(.fullscreen, "Fullscreen presentation changed", details: ["isPresented": newValue])
+            // AVKit owns fullscreen and temporarily hides this view.
+            // The inline session stays attached through that transition.
+            guard playerController?.isNativeFullscreenActive != true else { return }
+            miniPlayerStore.detachInline(owner: inlineID)
         }
         // Hero / zoom transition — only attached when a
         // namespace is available. The system looks up the
@@ -678,209 +795,53 @@ struct VideoDetailView: View {
                   controller.playbackState == .ready else { return }
             handleVideoDidEnd()
         }
-        // Reset the auto-play cursor on first appear so a
-        // fresh VideoDetailView always starts from the top
-        // of the recommendation queue.
-        .task {
-            model.resetNextUpCursor()
+    }
+
+    private func detailPanel(includesInfo: Bool) -> some View {
+        let defaultSection: DetailSection = includesInfo ? .info : .recommendations
+        let current = !includesInfo && selectedSection == .info ? .recommendations : selectedSection ?? defaultSection
+        return VStack(spacing: 0) {
+            DetailSectionBar(includesInfo: includesInfo, selection: current) {
+                selectedSection = $0
+            }
+            sectionScrollView(current)
         }
     }
 
-    /// Inner `ScrollView` containing the title, controls, and
-    /// comments. Two geometry listeners run on it:
-    ///
-    /// 1. **Comment pagination** — fires `loadMoreComments` when
-    ///    the user is within 200pt of the bottom of the comment
-    ///    list. The `hasScrolled` guard (contentOffset > 1pt)
-    ///    prevents the very first render from auto-loading.
-    /// 2. **Player scale** — maps content offset 0..240pt to
-    ///    `playerScale` 1.0..0.5. Scrolling down shrinks the
-    ///    player; scrolling back up grows it back to its rest
-    ///    size. Animated with a spring for a smooth feel.
-    /// Prominent UP entry card. Renders between the player
-    /// surface and the comments scroll so it stays pinned in
-    /// view while the user scrolls the comments — the
-    /// toolbar-principal button is too small to be
-    /// discoverable on its own. The whole row is wrapped in a
-    /// `NavigationLink(value:)` so the push is registered
-    /// with the parent `NavigationStack` (state-restorable,
-    /// deep-linkable, previewable). We do not surface an
-    /// avatar here because `BiliVideo` does not carry one
-    /// (the upstream `/x/web-interface/view` endpoint
-    /// returns a `pic` cover but not an owner face URL) —
-    /// keeping the row text-only avoids a placeholder gap.
-    private var upEntryCard: some View {
-        NavigationLink(value: UPProfileRoute.up(mid: video.ownerMid)) {
-            HStack(spacing: 12) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 38))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.detail.ownerName)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text("檢視 UP 主個人主頁")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+    // The combined section and toolbar types exhausted the iPad main stack
+    // when SwiftUI resolved them during the first navigation transition.
+    private func sectionScrollView(_ section: DetailSection, belowPlayer: Bool = false) -> some View {
+        DetailSectionScrollView(section: section, belowPlayer: belowPlayer) {
+            switch section {
+            case .info:
+                VideoInfoSection(
+                    model: model, repository: repository, playerController: playerController,
+                    belowPlayer: belowPlayer, materialDesign: materialDesign,
+                    showsFullDescription: $showsFullDescription, storedSubtitleEnabled: $storedSubtitleEnabled,
+                    retry: { loadRevision += 1 }, toolStrip: toolStrip
+                )
+            case .comments:
+                VideoCommentsSection(
+                    model: model, repository: repository, materialDesign: materialDesign,
+                    storedCommentSort: $storedCommentSort, newCommentText: $newCommentText,
+                    isSubmittingComment: $isSubmittingComment
+                )
+            case .recommendations:
+                VideoRecommendationsSection(model: model, repository: repository, autoPlayNext: $autoPlayNext)
             }
-            .padding(PaladalaTheme.Spacing.m)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .paladalaStreetPanel(fill: PaladalaTheme.paper, elevated: false)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PaladalaPressBounceButtonStyle())
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("開啟 UP 主個人主頁")
-    }
-
-    /// iPad regular-width layout: video + metadata scroll on the
-    /// left, fixed 380pt side panel on the right. The panel hosts
-    /// 推薦影片 / 評論 behind a segmented switcher at its top —
-    /// the combined rail the user asked for, mirroring the Apple
-    /// TV+ / YouTube detail page. Comment pagination keeps working
-    /// because the comments scroll view carries the same geometry
-    /// modifier as the single-column layout when it is visible.
-    @ViewBuilder
-    private func iPadSplitBody(geo: GeometryProxy, playerHeight: CGFloat) -> some View {
-        // Enlarging the player squeezes the recommendation
-        // panel instead of only growing downward — the split
-        // width is a fixed budget, so a bigger player means a
-        // narrower rail (clamped so it never collapses or
-        // swallows the screen).
-        let panelWidth: CGFloat = min(460, max(260, 380 / effectivePlayerSizeBias))
-        let leftWidth = geo.size.width - panelWidth
-        // Re-derive the player height from the *left column* width —
-        // the parent computed it against the full screen width,
-        // which would make the 16:9 surface far too tall here.
-        let columnPlayerHeight = leftWidth * playerAspectHeightOverWidth * playerScale * effectivePlayerSizeBias
-        HStack(alignment: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                playerSurface
-                    .frame(width: min(leftWidth, columnPlayerHeight / playerAspectHeightOverWidth),
-                           height: columnPlayerHeight)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-                    .onAppear { sleepTimer.setController(playerController) }
-                    .onDisappear { sleepTimer.setController(nil) }
-                    .onChange(of: playerController.map(ObjectIdentifier.init)) { _, _ in
-                        sleepTimer.setController(playerController)
-                    }
-                    .overlay {
-                        if isShowingNextUp {
-                            nextUpOverlay
-                        }
-                    }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xxl) {
-                        titleBlock
-                        if video.ownerMid > 0 {
-                            upEntryCard
-                        }
-                        controlPanel
-                        if aiSummaryShouldRender {
-                            aiSummarySection
-                        }
-                    }
-                    .padding(.horizontal, PaladalaTheme.Spacing.l)
-                    .padding(.vertical, PaladalaTheme.Spacing.xxl)
-                }
-            }
-            .frame(width: leftWidth)
-
-            VStack(spacing: 0) {
-                Picker("側欄內容", selection: $sidePanelSelection) {
-                    Text("推薦").tag(0)
-                    Text("評論").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-
-                if sidePanelSelection == 0 {
-                    ScrollView {
-                        // Vertical compact cards — the horizontal
-                        // rail (`relatedVideosSection`) is sized for
-                        // the full-width single-column layout and
-                        // overflows a 380pt side panel.
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(Array(model.relatedVideos.enumerated()), id: \.element.id) { index, related in
-                                NavigationLink(value: related) {
-                                    RelatedVideoCard(video: related, isNextUp: model.nextUpIndex == index)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, PaladalaTheme.Spacing.xxl)
-                    }
-                } else {
-                    ScrollView {
-                        commentPreview
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, PaladalaTheme.Spacing.xxl)
-                    }
-                    .modifier(CommentScrollGeometryModifier(
-                        model: model,
-                        repository: repository,
-                        playerScale: $playerScale,
-                        scalesPlayer: false
-                    ))
-                }
-            }
-            .frame(width: panelWidth)
+        } loadMore: {
+            Task { await model.loadMoreComments(repository: repository) }
         }
     }
 
-    private var commentsScrollView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xxl) {
-                titleBlock
-                if video.ownerMid > 0 {
-                    upEntryCard
-                }
-                controlPanel
-                if aiSummaryShouldRender {
-                    aiSummarySection
-                }
-                commentPreview
-                if !model.relatedVideos.isEmpty {
-                    relatedVideosSection
-                        // Force a fresh transition when the rail
-                        // first populates — the parent VStack
-                        // doesn't re-key on `model.relatedVideos`
-                        // (we use `.id(...)` on the section group
-                        // for the tab-switch animation in
-                        // UPProfileView but here the same
-                        // behaviour is implicit).
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-            }
-            .padding(.horizontal, PaladalaTheme.Spacing.l)
-            .padding(.vertical, PaladalaTheme.Spacing.xxl)
-        }
-        .modifier(CommentScrollGeometryModifier(
-            model: model,
-            repository: repository,
-            playerScale: $playerScale
-        ))
-    }
-
-    /// Three states collapse to one boolean so the
-    /// `commentsScrollView` VStack stays scannable:
-    ///   - loading + no data: show shimmer placeholder
-    ///   - has data: show expandable card
-    ///   - unavailable / no data: hide entirely (graceful absence)
-    private var aiSummaryShouldRender: Bool {
-        if model.aiSummary != nil { return true }
-        if model.aiSummaryLoading { return true }
-        return false
+    private func toolStrip(_ layout: VideoToolStrip.Layout) -> VideoToolStrip {
+        VideoToolStrip(
+            layout: layout, model: model, repository: repository, playerController: playerController,
+            sleepTimer: sleepTimer, playbackRate: $playbackRate,
+            storedPreferredQn: $storedPreferredQn, storedPreferredAudioQuality: $storedPreferredAudioQuality,
+            videoUpgradeReason: $videoUpgradeReason, videoUpgradeLabel: $videoUpgradeLabel,
+            audioUpgradeReason: $audioUpgradeReason, audioUpgradeLabel: $audioUpgradeLabel
+        )
     }
 
     /// First enabled plugin whose `cdn.pinHost` is non-empty,
@@ -928,11 +889,6 @@ struct VideoDetailView: View {
     private var playerSurface: some View {
         ZStack(alignment: .topLeading) {
             if let playback = model.playback, let controller = playerController {
-                // Keep the inline player in the hierarchy while
-                // fullscreen is presented. Removing it causes AVKit
-                // to briefly detach the player during the transition,
-                // leading to connection resets and black screens.
-                // The `.fullScreenCover` naturally hides it anyway.
                 PlayerView(
                     playback: playback,
                     video: model.detail,
@@ -942,6 +898,9 @@ struct VideoDetailView: View {
                     controller: controller,
                     sleepTimer: sleepTimer
                 )
+                    .onReceive(controller.$presentationSize) { size in
+                        if presentationSize != size { presentationSize = size }
+                    }
                     .onAppear { model.isPlaying = true }
                     .onDisappear { model.isPlaying = false }
 
@@ -955,7 +914,12 @@ struct VideoDetailView: View {
                         )
                     }
                     .overlay {
-                        if model.isLoading {
+                        if model.errorMessage != nil {
+                            Button { loadRevision += 1 } label: {
+                                Label("重試播放", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderedProminent)
+                        } else if model.isLoading {
                             ProgressView()
                                 .tint(.white)
                         } else {
@@ -970,460 +934,338 @@ struct VideoDetailView: View {
             // text now lives inside PlayerView so it follows inline and
             // fullscreen playback surfaces consistently.
         }
-        // No aspectRatio here — the parent `body`'s GeometryReader
-        // gives the surface a fixed `height` from the
-        // `playerScale` interpolation. The 16:9 video letterboxes
-        // inside whatever frame we give it. We `.clipped()` so
-        // when the player shrinks to 50% the cover and chrome
-        // don't bleed past the new height. The `.clipShape`
-        // rounds the outer corners — the custom player controls
-        // (play/pause, skip) sit in the centre of the view and
-        // are not clipped by the rounded rectangle.
-        .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: PaladalaTheme.cornerStyle))
-        .overlay(alignment: .bottomTrailing) {
-            #if !targetEnvironment(macCatalyst)
-            playerResizeGrip
-            #endif
+        .background(.black)
+        .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: .continuous))
+    }
+
+    /// Method-reference callback for the 大会员 upgrade
+    /// sheet's "去登录" action. Lives on the view (not as
+    /// an inline closure) because the modifier's parameter
+    /// context can't resolve `@EnvironmentObject`'s dynamic
+    /// member lookup; a method reference keeps the
+    /// `router.openLogin()` call inside this method body
+    /// where the wrapped value access works.
+    private func presentLoginSheet() {
+        router.openLogin()
+    }
+
+    /// Method-reference callback for the 大会员 upgrade
+    /// sheet's "去开通/续费" action. Routes through
+    /// `UIApplication.open` because B站's account hub lives
+    /// off-app; an in-app WebView wrapper would be a
+    /// follow-up (see CHANGELOG "Unreleased — premium
+    /// quality" risk note).
+    private func openVipUpgradePage() {
+        UIApplication.shared.open(VipUpgradeURL.upgrade)
+    }
+
+    /// YouTube-style "next up" overlay shown briefly when the
+    /// current video reaches its end and the user has the
+    /// auto-play queue populated. Shows the next-up cover +
+    /// title with a 5-second countdown; tapping the overlay
+    /// jumps to it immediately. Auto-dismisses when the
+    /// countdown hits zero — the parent view then either
+    /// navigates to the next-up (when `autoPlayNext` is on)
+    /// or hides the overlay.
+    @ViewBuilder
+    private var nextUpOverlay: some View {
+        if isShowingNextUp {
+            // PR-6 (M4): the overlay is now always rendered when
+            // the video ends.  When the related-queue is empty
+            // (`nextUpIndex == nil` or out of range) we still
+            // surface a "replay / back to feed" card so the user
+            // has somewhere to go from the end-of-video state
+            // instead of being stuck on the last frame.
+            let hasQueue: Bool = {
+                guard let next = model.nextUpIndex else { return false }
+                return next < model.relatedVideos.count
+            }()
+            VStack(spacing: 12) {
+                if hasQueue, let next = model.nextUpIndex,
+                   next < model.relatedVideos.count {
+                    let video = model.relatedVideos[next]
+                    Text("下一個影片")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    CoverImage(url: video.coverURL)
+                        .frame(width: 200, height: 120)
+                        .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: PaladalaTheme.cornerStyle))
+                    Text(video.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                } else {
+                    Text("已經看完了")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                }
+                HStack(spacing: 12) {
+                    if hasQueue {
+                        Button {
+                            Haptics.tap()
+                            advanceToNextUp()
+                        } label: {
+                            Label("立即播放", systemImage: "play.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(.white)
+                        .foregroundStyle(.black)
+                    } else {
+                        // PR-6 (M4) end-of-video replay path.  The
+                        // original code rendered the overlay only
+                        // when there was a queue; empty-queue
+                        // videos (very common — most older clips
+                        // have no related list) left the user
+                        // stranded.  Always offer replay + back.
+                        Button {
+                            Haptics.tap()
+                            playerController?.play()
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isShowingNextUp = false
+                            }
+                        } label: {
+                            Label("重新播放", systemImage: "arrow.counterclockwise")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .tint(.white)
+                        .foregroundStyle(.black)
+                        Button {
+                            Haptics.tap()
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isShowingNextUp = false
+                            }
+                            router.open(.home)
+                        } label: {
+                            Label("回到首頁", systemImage: "house.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .tint(.white)
+                    }
+                }
+                if isCountingDownToNext && hasQueue {
+                    Text("\(nextUpCountdown) 秒後自動播放")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.7))
+                        .transition(.opacity)
+                }
+            }
+            .padding(20)
+            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: PaladalaTheme.cornerStyle))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transition(.opacity.combined(with: .scale(scale: 0.92)))
         }
     }
 
-    /// Bottom-right corner grip that drag-resizes the player
-    /// surface vertically ( pinch-style affordance) and persists
-    /// the multiplier via `playerSizeBias`. The grip stays out of
-    /// the way of AVKit's transport controls: it is small,
-    /// bottom-trailing, and only intercepts touches in its own
-    /// 44x44 hit area.
-    private var playerResizeGrip: some View {
-        // Apple-style corner affordance: a thin curve hugging the
-        // player's rounded corner (the macOS resize-corner idiom)
-        // instead of a button glyph — it reads as part of the
-        // surface itself.
-        CornerResizeAffordance()
-            .stroke(Color.white.opacity(0.75), lineWidth: 2)
-            .frame(width: 26, height: 26)
-            .shadow(color: .black.opacity(0.5), radius: 1.5)
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        if playerSizeBiasDragStart == nil {
-                            playerSizeBiasDragStart = playerSizeBias
-                        }
-                        let start = playerSizeBiasDragStart ?? 1.0
-                        // Dragging down-right enlarges; up-left shrinks.
-                        // ~240pt of travel maps to the full 0.6…1.6 range.
-                        let delta = (value.translation.height + value.translation.width) / 480
-                        playerSizeBiasLive = min(1.6, max(0.6, start + delta))
-                    }
-                    .onEnded { _ in
-                        if let live = playerSizeBiasLive {
-                            playerSizeBias = live
-                        }
-                        playerSizeBiasLive = nil
-                        playerSizeBiasDragStart = nil
-                        Haptics.selection()
-                    }
-            )
-            .accessibilityLabel("調整播放器大小")
+    /// Helper invoked from both the "立即播放" button and the
+    /// countdown-timer expiry. Pops the next-up entry off the
+    /// queue, navigates to it, and resets the cursor.
+    private func advanceToNextUp() {
+        guard let video = model.consumeNextUp() else { return }
+        nextUpCountdownTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isShowingNextUp = false
+            isCountingDownToNext = false
+        }
+        router.openVideo(video)
     }
 
-    @ViewBuilder
-    private var titleText: some View {
-        Text(model.detail.title)
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(.primary)
-            .fixedSize(horizontal: false, vertical: true)
+    /// End-of-stream handler. Subscribed to
+    /// `.paladalaVideoDidPlayToEnd`. Branches on the user's
+    /// `paladala.autoPlayNext` preference:
+    ///   - off: surface the overlay with no countdown; user
+    ///     must tap "立即播放" or "取消".
+    ///   - on: start a 5 s countdown that auto-advances.
+    ///
+    /// Skipped entirely when the recommendation queue is
+    /// empty (Bilibili returned no related videos) so the
+    /// user doesn't see an overlay with no actionable
+    /// content.
+    private func handleVideoDidEnd() {
+        nextUpCountdownTask?.cancel()
+        nextUpCountdown = Self.nextUpCountdownDuration
+        // PR-6 (M4): always render the end-overlay, even when the
+        // related-queue is empty.  Previously the early-return
+        // left the player frozen on the last frame with no CTA.
+        // The conditional inside the overlay (`hasQueue`) flips the
+        // body between "Replay + Back-to-feed" and the normal
+        // "立即播放 next" countdown.
+        let hasQueue = (model.nextUpIndex != nil)
+            && (model.nextUpIndex ?? 0) < model.relatedVideos.count
+        if !hasQueue {
+            // No queue → show the static "replay + return" card.
+            isCountingDownToNext = false
+            withAnimation(.easeInOut(duration: 0.22)) {
+                isShowingNextUp = true
+            }
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isShowingNextUp = true
+            isCountingDownToNext = autoPlayNext
+        }
+        guard isCountingDownToNext else { return }
+        nextUpCountdownTask = Task { @MainActor in
+            while nextUpCountdown > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                nextUpCountdown -= 1
+            }
+            advanceToNextUp()
+        }
+    }
+}
+
+/// Defer the selected content until SwiftUI evaluates this scroll view,
+/// after the enclosing GeometryReader and column stacks have returned.
+private struct DetailSectionScrollView<Content: View>: View {
+    let section: DetailSection
+    let belowPlayer: Bool
+    @ViewBuilder let content: () -> Content
+    let loadMore: () -> Void
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m, content: content)
+                .paladalaGlassGroup()
+                .padding(.horizontal, belowPlayer ? PaladalaTheme.Spacing.xl : PaladalaTheme.Spacing.m)
+                .padding(.bottom, PaladalaTheme.Spacing.l)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            section == .comments && geometry.contentOffset.y > 1 &&
+                geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 200
+        } action: { _, nearEnd in
+            if nearEnd { loadMore() }
+        }
+        .id(section)
+    }
+}
+
+private struct VideoInfoSection: View {
+    @ObservedObject var model: VideoDetailViewModel
+    let repository: PaladalaRepository
+    let playerController: PlayerController?
+    let belowPlayer: Bool
+    let materialDesign: MaterialDesign
+    @Binding var showsFullDescription: Bool
+    @Binding var storedSubtitleEnabled: Bool
+    let retry: () -> Void
+    let toolStrip: (VideoToolStrip.Layout) -> VideoToolStrip
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        titleBlock
+            .padding(.top, belowPlayer ? PaladalaTheme.Spacing.xl : PaladalaTheme.Spacing.xs)
+        if model.aiSummary != nil || model.aiSummaryLoading {
+            aiSummarySection
+        }
+    }
+
+    private var authorLink: some View {
+        NavigationLink(value: UPProfileRoute.up(mid: model.detail.ownerMid)) {
+            HStack(spacing: 8) {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.title)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(model.detail.ownerName)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PaladalaPressBounceButtonStyle())
+        .accessibilityHint("開啟 UP 主個人主頁")
     }
 
     private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m) {
-            titleText
-            // Consumption metrics: 播放 / 彈幕 / 評論 / 時長.
-            // 評論 is the *comment* count (`replyCount`), distinct
-            // from 彈幕 (danmaku).  Previously the second pill was
-            // danmaku with a filled chat-bubble icon, which the
-            // user read as "comments" and expected the COMMENTS
-            // section below to show that many rows.  Adding the
-            // dedicated 評論 pill makes the mapping unambiguous.
-            // Likes and other engagement counters are shown in a
-            // separate row below.
-            HStack(spacing: 8) {
-                MetricPill(systemImage: "play.fill", text: model.detail.viewCount.compactCount)
-                MetricPill(systemImage: "text.bubble", text: model.detail.danmakuCount.compactCount)
-                MetricPill(systemImage: "text.bubble.fill", text: model.detail.replyCount.compactCount)
-                MetricPill(systemImage: "clock.fill", text: model.detail.duration.mmss)
-            }
-            if model.detail.likeCount > 0
-                || model.detail.coinCount != nil
-                || model.detail.favoriteCount != nil
-                || model.detail.shareCount != nil {
-                // Keep action totals separate from views, danmaku,
-                // and comments. Optional counters are omitted when
-                // the response shape did not supply them.
-                HStack(spacing: 8) {
-                    MetricPill(systemImage: "hand.thumbsup", text: model.detail.likeCount.compactCount)
-                        .accessibilityLabel("點讚 \(model.detail.likeCount.compactCount)")
-                    if let coinCount = model.detail.coinCount {
-                        MetricPill(systemImage: "bitcoinsign.circle", text: coinCount.compactCount)
-                            .accessibilityLabel("投幣 \(coinCount.compactCount)")
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+            HStack(alignment: .firstTextBaseline, spacing: PaladalaTheme.Spacing.m) {
+                Text(model.detail.title)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("videoDetail.title")
+                if !model.detail.description.isEmpty {
+                    Button {
+                        showsFullDescription.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if !typeSize.isAccessibilitySize {
+                                Text(showsFullDescription ? "收起" : "說明")
+                            }
+                            Image(systemName: showsFullDescription ? "chevron.up" : "chevron.down")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .fixedSize()
+                        .frame(minWidth: 44)
+                        .contentShape(Rectangle().inset(by: -8))
                     }
-                    if let favoriteCount = model.detail.favoriteCount {
-                        MetricPill(systemImage: "bookmark", text: favoriteCount.compactCount)
-                            .accessibilityLabel("收藏 \(favoriteCount.compactCount)")
-                    }
-                    if let shareCount = model.detail.shareCount {
-                        MetricPill(systemImage: "square.and.arrow.up", text: shareCount.compactCount)
-                            .accessibilityLabel("分享 \(shareCount.compactCount)")
-                    }
+                    .accessibilityLabel(showsFullDescription ? "收起影片說明" : "展開影片說明")
                 }
             }
+            VideoStatisticsBar(model: model, repository: repository)
+                .id(model.detail.id)
+            if showsFullDescription && !model.detail.description.isEmpty {
+                Text(model.detail.description)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(.bottom, PaladalaTheme.Spacing.s)
+            }
+            Divider()
+            HStack(spacing: PaladalaTheme.Spacing.m) {
+                if model.detail.ownerMid > 0 {
+                    authorLink.frame(minWidth: 116, alignment: .leading)
+                    Spacer(minLength: 0)
+                }
+                playbackTools
+            }
+            .padding(.top, PaladalaTheme.Spacing.xs)
             if let error = model.errorMessage {
                 VStack(alignment: .leading, spacing: 8) {
                     ErrorBanner(message: error)
-                    Button {
-                        Task { await model.load(repository: repository) }
-                    } label: {
-                        Label("重試播放", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(PaladalaGlassButtonStyle(materialDesign: materialDesign))
-                }
-            }
-            if !model.detail.description.isEmpty {
-                Text(model.detail.description)
-                    .font(PaladalaTheme.FontRole.bodySmall)
-                    .foregroundStyle(PaladalaTheme.mutedInk)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var controlPanel: some View {
-        // Six chips: subtitle, danmaku, quality, download, sleep,
-        // coin. The previous iteration also exposed a 倍速 menu,
-        // but AVPlayerViewController already surfaces the same
-        // set natively (long-press the play button → speed
-        // picker) so keeping a duplicate here caused the two
-        // surfaces to drift — clearing it lets the AVKit path own
-        // speed. Sleep timer is NOT a duplicate of anything in
-        // the system transport, so it stays.
-        HStack(spacing: 0) {
-            controlCell { subtitleChip }
-            controlCell { danmakuChip }
-            controlCell { qualityMenu }
-            controlCell { audioQualityMenu }
-            controlCell { speedChip }
-            controlCell { downloadButton }
-            controlCell { sleepTimerChip }
-            controlCell(showsDivider: false) { coinButton }
-        }
-        .font(PaladalaTheme.FontRole.labelMono)
-        .foregroundStyle(PaladalaTheme.ink)
-        .frame(maxWidth: .infinity)
-        .paladalaStreetPanel(fill: PaladalaTheme.paper, elevated: false)
-        // Coin-banner overlay anchored to the bottom of the
-        // card.  Renders only while `model.coinToast` is set,
-        // auto-dismisses via `Task.sleep` in the model so the
-        // view stays declarative.
-        .overlay(alignment: .bottom) {
-            if let toast = model.coinToast {
-                CoinToastBanner(text: toast)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.34, dampingFraction: 0.86),
-                   value: model.coinToast)
-    }
-
-    private func controlCell<Content: View>(
-        showsDivider: Bool = true,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        content()
-            .frame(maxWidth: .infinity, minHeight: 76)
-            .contentShape(Rectangle())
-            .overlay(alignment: .trailing) {
-                if showsDivider {
-                    Rectangle()
-                        .fill(PaladalaTheme.glassStroke)
-                        .frame(width: 0.5)
-                        .padding(.vertical, 18)
-                }
-            }
-    }
-
-    /// Playback-rate menu — 0.5x through 5x. Persisted via
-    /// `paladala.playbackRate` so the choice survives across
-    /// videos and launches; re-applied whenever a new
-    /// controller/session spins up (the AVKit transport's own
-    /// speed picker caps out at 2x, which is why this menu
-    /// exists despite the system surface).
-    private var speedChip: some View {
-        Menu {
-            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0], id: \.self) { rate in
-                Button {
-                    Haptics.selection()
-                    playbackRate = rate
-                    playerController?.setRate(Float(rate))
-                } label: {
-                    if playbackRate == rate {
-                        Label(rateLabel(rate), systemImage: "checkmark")
-                    } else {
-                        Text(rateLabel(rate))
+                    if model.playback == nil {
+                        Button(action: retry) {
+                            Label("重試播放", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(PaladalaGlassButtonStyle(materialDesign: materialDesign))
                     }
                 }
             }
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: playbackRate == 1.0 ? "gauge" : "gauge.with.needle")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text(rateLabel(playbackRate))
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-        }
-        .paladalaActionPill()
-        .onAppear {
-            if playbackRate != 1.0 {
-                playerController?.setRate(Float(playbackRate))
-            }
         }
     }
 
-    private func rateLabel(_ rate: Double) -> String {
-        rate == floor(rate) ? "\(Int(rate))x" : String(format: "%gx", rate)
-    }
-
-    /// Subtitle toggle.  Disabled when the upstream didn't
-    /// publish a timed-text track for the active video — the
-    /// button dims and ignores taps in that case.
-    private var subtitleChip: some View {
-        Toggle(isOn: $model.subtitleEnabled) {
-            // Animated icon swap: outlined glyph when off, filled
-            // when on, with a 220 ms crossfade + slight scale
-            // so toggling feels deliberate rather than binary.
-            VStack(spacing: 6) {
-                Image(systemName: model.subtitleEnabled
-                      ? "captions.bubble.fill"
-                      : "captions.bubble")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text("字幕")
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
+    private var playbackTools: some View {
+        ViewThatFits(in: .horizontal) {
+            toolStrip(.full)
+            toolStrip(.captions)
+            toolStrip(.menu)
         }
-        .toggleStyle(.button)
-        .disabled(model.subtitleTrack == nil)
-        .paladalaActionPill()
-        .onChange(of: model.subtitleEnabled) { _, newValue in
-            storedSubtitleEnabled = newValue
-        }
-    }
-
-    /// Danmaku toggle.  Same animation contract as
-    /// `subtitleChip` so the two toggles feel like a pair.
-    private var danmakuChip: some View {
-        Toggle(isOn: $model.danmakuEnabled) {
-            VStack(spacing: 6) {
-                Image(systemName: model.danmakuEnabled
-                      ? "text.bubble.fill"
-                      : "text.bubble")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text("彈幕")
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-        }
-        .toggleStyle(.button)
-        .paladalaActionPill()
-    }
-
-    /// Download button.  Renders one of four labels
-    /// depending on `model.downloadState`:
-    ///   - `.notDownloaded`     → "下载" + down arrow
-    ///   - `.downloading(p)`    → "\(p*100)%" + stop icon,
-    ///     second tap cancels
-    ///   - `.downloaded`        → "已下载" + checkmark
-    ///   - `.failed(message)`   → "重试下载" + retry icon
-    ///
-    /// Disabled (and dimmed) when the device is offline or
-    /// the playback has not yet loaded — the network is
-    /// required to fetch the DASH manifest that backs a
-    /// download, and the user is not yet looking at a video
-    /// they could want to keep.
-    private var downloadButton: some View {
-        let canStart = model.playback != nil
-        return Button {
-            Haptics.tap()
-            model.onDownloadTap()
-        } label: {
-            downloadButtonLabel
-        }
-        .paladalaActionPill()
-        .disabled(!canStart)
-        .opacity(canStart ? 1 : 0.5)
-    }
-
-    /// Pure value builder for the download button label.
-    /// Pulled out of `downloadButton` so the parent can stay
-    /// a regular `some View` (no `@ViewBuilder` gymnastics
-    /// around a `let` + `switch`).  Uses `.contentTransition`
-    /// so the icon swaps with a 220 ms crossfade when the
-    /// download state flips — the user gets a clear "the
-    /// button did something" cue without us adding an extra
-    /// spinner overlay.
-    @ViewBuilder
-    private var downloadButtonLabel: some View {
-        switch model.downloadState {
-        case .notDownloaded:
-            VStack(spacing: 6) {
-                Image(systemName: "arrow.down.circle")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text("下載")
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-        case .downloading(let p):
-            VStack(spacing: 6) {
-                Image(systemName: "stop.fill")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text("\(Int(p * 100))%")
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-        case .downloaded:
-            VStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text("已下載")
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-        case .failed:
-            VStack(spacing: 6) {
-                Image(systemName: "exclamationmark.arrow.circlepath")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text("重試")
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-        }
-    }
-
-    /// Sleep-timer chip. Wraps a `Menu` with Off / 15 / 30 / 60
-    /// minute choices; selection funnels into `SleepTimer.start`
-    /// (which then drives the HUD). The label glyph swaps to a
-    /// filled "moon.zzz.fill" while a countdown is active so the
-    /// user can see at a glance that a timer is running. Has no
-    /// effect when the controller hasn't mounted yet — the
-    /// `onChange(of:)` that late-binds the controller also
-    /// flushes any queued selection.
-    private var sleepTimerChip: some View {
-        Menu {
-            Button {
-                sleepTimer.cancel()
-            } label: {
-                Label(L10n.video.sleepTimer.off, systemImage: "moon")
-            }
-            Button {
-                sleepTimer.start(minutes: 15)
-            } label: {
-                Text(L10n.video.sleepTimer.minutes15)
-            }
-            Button {
-                sleepTimer.start(minutes: 30)
-            } label: {
-                Text(L10n.video.sleepTimer.minutes30)
-            }
-            Button {
-                sleepTimer.start(minutes: 60)
-            } label: {
-                Text(L10n.video.sleepTimer.minutes60)
-            }
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: sleepTimer.isActive
-                      ? "moon.zzz.fill"
-                      : "moon.zzz")
-                    .font(.body.weight(.black))
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                Text(L10n.video.sleepTimer.title)
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-        }
-        .disabled(playerController == nil)
-    }
-
-    /// 投币 (B-coin) button.  The label flips to a filled glyph + count chip once the user has given at least one
-    /// coin, so the action bar surfaces both the action and its
-    /// current state in a single tap target.  The 1x / 2x
-    /// choice lives in the menu so the chip itself stays a
-    /// single tap ("give one more"); long-press / chevron pick
-    /// for "give two at once" is exposed for power users.
-    private var coinButton: some View {
-        Menu {
-            Button {
-                Haptics.tap()
-                Task {
-                    await model.giveCoins(multiply: 1, repository: repository)
-                    scheduleCoinToastDismiss()
-                }
-            } label: {
-                Label("投 1 枚硬幣", systemImage: "bitcoinsign.circle")
-            }
-            Button {
-                Haptics.tap()
-                Task {
-                    await model.giveCoins(multiply: 2, repository: repository)
-                    scheduleCoinToastDismiss()
-                }
-            } label: {
-                Label("投 2 枚硬幣", systemImage: "bitcoinsign.circle.fill")
-            }
-            if model.coinGiven > 0 {
-                Divider()
-                Text("已投 \(model.coinGiven) 枚")
-            }
-        } label: {
-            // The label crosses between three visual states:
-            //   idle / dimmed        — outline glyph + "投币"
-            //   pending              — outline + progressView
-            //   given (≥ 1)          — filled glyph + count chip
-            // `.contentTransition` crossfades the icon swap so
-            // the state change reads as motion, not a blink.
-            VStack(spacing: 6) {
-                if model.coinInFlight {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: model.coinGiven > 0
-                          ? "bitcoinsign.circle.fill"
-                          : "bitcoinsign.circle")
-                        .font(.body.weight(.black))
-                        .contentTransition(.symbolEffect(.replace.downUp))
-                }
-                Text(model.coinGiven > 0 ? "已投 \(model.coinGiven)" : "投幣")
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .contentTransition(.numericText(value: Double(model.coinGiven)))
-            }
-        }
-        .paladalaActionPill()
-        .disabled(model.coinInFlight)
-    }
-
-    /// Auto-dismiss the coin-success toast after ~1.6 s.
-    /// Lives on the view so the timer survives re-renders of
-    /// `controlPanel` (a `Task` captured inside `model` would
-    /// get cancelled when the view disappears and re-appears).
-    private func scheduleCoinToastDismiss() {
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_600_000_000)
-            model.clearCoinToast()
-        }
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: model.subtitleEnabled) { _, value in storedSubtitleEnabled = value }
     }
 
     /// Bilibili official "AI 视频总结" card. Header row is
@@ -1443,27 +1285,16 @@ struct VideoDetailView: View {
                     Image(systemName: "sparkles")
                         .foregroundStyle(PaladalaTheme.biliPink)
                     Text(L10n.aiSummary.title)
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .foregroundStyle(PaladalaTheme.biliPink)
-                        .textCase(.uppercase)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
                     Spacer()
                     if model.aiSummaryLoading {
                         ProgressView()
                             .controlSize(.mini)
                     } else if let summary = model.aiSummary {
                         Text("\(summary.outline.count)")
-                            .font(PaladalaTheme.FontRole.labelMono)
-                            .foregroundStyle(PaladalaTheme.ink)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(PaladalaTheme.coolGray)
-                            .overlay {
-                                Rectangle()
-                                    .strokeBorder(
-                                        PaladalaTheme.ink,
-                                        lineWidth: PaladalaTheme.hairlineWidth
-                                    )
-                            }
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                         Image(systemName: model.aiSummaryExpanded
                               ? "chevron.up" : "chevron.down")
                             .font(.caption.weight(.semibold))
@@ -1481,7 +1312,7 @@ struct VideoDetailView: View {
             }
         }
         .padding(PaladalaTheme.Spacing.l)
-        .paladalaCardSurface(materialDesign)
+        .paladalaCardSurface(.liquidGlass)
     }
 
     /// Body of the AI summary card (rendered only when expanded).
@@ -1594,6 +1425,173 @@ struct VideoDetailView: View {
         .accessibilityLabel("\(bullet.timestampLabel) \(bullet.content)")
         .accessibilityHint(L10n.aiSummary.seekHint)
     }
+}
+
+/// A separate view keeps ViewThatFits from storing three expanded menu
+/// hierarchies in the title block while it tries different widths.
+private struct VideoToolStrip: View {
+    enum Layout { case full, captions, menu }
+
+    let layout: Layout
+    @ObservedObject var model: VideoDetailViewModel
+    let repository: PaladalaRepository
+    let playerController: PlayerController?
+    @ObservedObject var sleepTimer: SleepTimer
+    @Binding var playbackRate: Double
+    @Binding var storedPreferredQn: Int
+    @Binding var storedPreferredAudioQuality: Int
+    @Binding var videoUpgradeReason: VipUpgradeReason?
+    @Binding var videoUpgradeLabel: String?
+    @Binding var audioUpgradeReason: VipUpgradeReason?
+    @Binding var audioUpgradeLabel: String?
+    @EnvironmentObject private var authStore: AuthStore
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if layout != .menu {
+                subtitleToggle
+                danmakuToggle
+            }
+            if layout == .full {
+                Divider().frame(height: 18).padding(.horizontal, 6)
+                qualityMenu
+                speedMenu
+                downloadButton
+            }
+            Menu {
+                if layout == .menu {
+                    Toggle(isOn: $model.subtitleEnabled) {
+                        Label("字幕", systemImage: "captions.bubble")
+                    }
+                    .disabled(model.subtitleTrack == nil)
+                    Toggle(isOn: $model.danmakuEnabled) {
+                        Label("彈幕", systemImage: "text.bubble")
+                    }
+                }
+                if layout != .full {
+                    qualityMenu
+                    speedMenu
+                }
+                audioQualityMenu
+                sleepTimerMenu
+                if layout != .full { downloadButton }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("播放設定")
+            .accessibilityIdentifier("videoDetail.playbackSettings")
+        }
+        .buttonStyle(.plain)
+        .menuStyle(.button)
+        .font(.subheadline.weight(.medium))
+        .padding(.horizontal, layout == .menu ? 0 : 6)
+        .fixedSize()
+        .paladalaGlassSurface(in: Capsule())
+    }
+
+    /// Playback-rate menu — 0.5x through 5x. Persisted via
+    /// `paladala.playbackRate` so the choice survives across
+    /// videos and launches; re-applied whenever a new
+    /// controller/session spins up (the AVKit transport's own
+    /// speed picker caps out at 2x, which is why this menu
+    /// exists despite the system surface).
+    private var speedMenu: some View {
+        Menu {
+            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0], id: \.self) { rate in
+                Button {
+                    Haptics.selection()
+                    playbackRate = rate
+                    playerController?.setRate(Float(rate))
+                } label: {
+                    if playbackRate == rate {
+                        Label(rateLabel(rate), systemImage: "checkmark")
+                    } else {
+                        Text(rateLabel(rate))
+                    }
+                }
+            }
+        } label: {
+            Text(rateLabel(playbackRate))
+                .monospacedDigit()
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("播放速度")
+        .accessibilityValue(rateLabel(playbackRate))
+    }
+
+    private func rateLabel(_ rate: Double) -> String {
+        rate.formatted(.number.precision(.fractionLength(0...2))) + "×"
+    }
+
+    private var subtitleToggle: some View {
+        playbackToggle("字幕", symbol: "captions.bubble", isOn: $model.subtitleEnabled)
+            .disabled(model.subtitleTrack == nil)
+    }
+
+    private var danmakuToggle: some View {
+        playbackToggle("彈幕", symbol: "text.bubble", isOn: $model.danmakuEnabled)
+    }
+
+    private func playbackToggle(_ title: LocalizedStringKey, symbol: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            Haptics.selection()
+            isOn.wrappedValue.toggle()
+        } label: {
+            Image(systemName: isOn.wrappedValue ? symbol + ".fill" : symbol)
+                .font(.body.weight(.medium))
+                .foregroundStyle(isOn.wrappedValue ? Color.accentColor : .primary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(isOn.wrappedValue ? "開啟" : "關閉")
+        .accessibilityAddTraits(isOn.wrappedValue ? .isSelected : [])
+    }
+
+    private var downloadButton: some View {
+        let completed: Bool
+        if case .downloaded = model.downloadState { completed = true } else { completed = false }
+        return Button {
+            Haptics.tap()
+            model.onDownloadTap()
+        } label: {
+            Group {
+                switch model.downloadState {
+                case .notDownloaded:
+                    Label("下載", systemImage: "arrow.down.circle")
+                case .downloading(let progress):
+                    Text(progress.formatted(.percent.precision(.fractionLength(0))))
+                        .monospacedDigit()
+                        .accessibilityLabel("取消下載，已下載 \(Int(progress * 100))%")
+                case .downloaded:
+                    Label("已下載", systemImage: "checkmark.circle.fill")
+                case .failed:
+                    Label("重試下載", systemImage: "arrow.clockwise.circle")
+                }
+            }
+            .labelStyle(.iconOnly)
+            .font(.body.weight(.medium))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .disabled(model.playback == nil || completed)
+    }
+
+    private var sleepTimerMenu: some View {
+        Menu {
+            Button(L10n.video.sleepTimer.off) { sleepTimer.cancel() }
+            Button(L10n.video.sleepTimer.minutes15) { sleepTimer.start(minutes: 15) }
+            Button(L10n.video.sleepTimer.minutes30) { sleepTimer.start(minutes: 30) }
+            Button(L10n.video.sleepTimer.minutes60) { sleepTimer.start(minutes: 60) }
+        } label: {
+            Label(L10n.video.sleepTimer.title, systemImage: sleepTimer.isActive ? "moon.zzz.fill" : "moon.zzz")
+        }
+        .disabled(playerController == nil)
+    }
 
     /// Quality menu lifted out of `controlPanel` so the helper that
     /// maps qn code → label stays scoped to this file. The menu
@@ -1674,7 +1672,7 @@ struct VideoDetailView: View {
                     Task { await model.setPreferredQn(qn, repository: repository) }
                 } label: {
                     let title = quality.title(isVIP: isVIP)
-                    if model.preferredQn == qn {
+                    if (model.playback?.selectedVideoQn ?? model.preferredQn) == qn {
                         Label(title, systemImage: "checkmark")
                     } else {
                         Text(title)
@@ -1682,16 +1680,13 @@ struct VideoDetailView: View {
                 }
             }
         } label: {
-            VStack(spacing: 6) {
-                Image(systemName: "rectangle.stack.badge.play")
-                    .font(.body.weight(.black))
-                Text(currentQualityLabel())
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
+            Text(currentQualityLabel())
+                .padding(.horizontal, 8)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel(L10n.player.quality)
+        .accessibilityValue(currentQualityLabel())
     }
 
     /// Resolve the upgrade-sheet reason from the current auth
@@ -1710,27 +1705,6 @@ struct VideoDetailView: View {
         // sheet copy and primary action differ.
         if let badge, badge.kind != .none, badge.isExpired { return .expired }
         return .notVIP
-    }
-
-    /// Method-reference callback for the 大会员 upgrade
-    /// sheet's "去登录" action. Lives on the view (not as
-    /// an inline closure) because the modifier's parameter
-    /// context can't resolve `@EnvironmentObject`'s dynamic
-    /// member lookup; a method reference keeps the
-    /// `router.openLogin()` call inside this method body
-    /// where the wrapped value access works.
-    private func presentLoginSheet() {
-        router.openLogin()
-    }
-
-    /// Method-reference callback for the 大会员 upgrade
-    /// sheet's "去开通/续费" action. Routes through
-    /// `UIApplication.open` because B站's account hub lives
-    /// off-app; an in-app WebView wrapper would be a
-    /// follow-up (see CHANGELOG "Unreleased — premium
-    /// quality" risk note).
-    private func openVipUpgradePage() {
-        UIApplication.shared.open(VipUpgradeURL.upgrade)
     }
 
     /// Audio quality menu, sibling of `qualityMenu`. The user
@@ -1788,7 +1762,7 @@ struct VideoDetailView: View {
                 } label: {
                     let title = audio.title +
                         (audio.requiresVIP && !isVIP ? " · " + L10n.vip.lockedBadge : "")
-                    if model.preferredAudioQuality == qn {
+                    if (model.playback?.selectedAudioQn ?? model.preferredAudioQuality) == qn {
                         Label(title, systemImage: "checkmark")
                     } else {
                         Text(title)
@@ -1796,16 +1770,8 @@ struct VideoDetailView: View {
                 }
             }
         } label: {
-            VStack(spacing: 6) {
-                Image(systemName: "speaker.wave.2.bubble.left.fill")
-                    .font(.body.weight(.black))
-                Text(currentAudioQualityLabel())
-                    .font(PaladalaTheme.FontRole.labelMono)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
+            Label("\(L10n.player.audioQuality) · \(currentAudioQualityLabel())", systemImage: "speaker.wave.2")
         }
-        .accessibilityLabel(L10n.player.audioQuality)
     }
 
     /// Map the current preferred qn to the user-facing label.
@@ -1825,99 +1791,65 @@ struct VideoDetailView: View {
     /// shows the proper "1080P Hi-Res · 大会员" label rather
     /// than the bare ladder name.
     private func currentQualityLabel() -> String {
-        qnLabel(model.preferredQn)
+        qnLabel(model.playback?.selectedVideoQn ?? model.preferredQn)
     }
 
     /// Render the current audio-quality label for the toolbar
     /// button. Honors VIP gating.
     private func currentAudioQualityLabel() -> String {
-        if let q = BiliAudioQuality(rawValue: model.preferredAudioQuality) {
+        if let q = BiliAudioQuality(rawValue: model.playback?.selectedAudioQn ?? model.preferredAudioQuality) {
             let isVIP = authStore.activeAccount?.vipBadge?.canAccessGatedQuality == true
             return q.title + (q.requiresVIP && !isVIP ? " · " + L10n.vip.lockedBadge : "")
         }
         return "\(model.preferredAudioQuality)K"
     }
+}
 
-    private var commentPreview: some View {
-        let isNative = PaladalaTheme.usesNativeLayout
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Comments")
-                    .font(isNative ? PaladalaTheme.IOSNative.headline
-                                   : PaladalaTheme.FontRole.sectionHeader)
-                    .foregroundStyle(isNative ? .primary : PaladalaTheme.ink)
-                    .textCase(isNative ? nil : .uppercase)
-                Spacer()
-                if model.commentsLoading {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if !model.comments.isEmpty {
-                    Text("\(max(model.comments.count, model.commentsTotalCount))")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(PaladalaTheme.mutedInk)
-                        // The count flips from "—" (loading) to a
-                        // real number on first paint. The
-                        // spring-in transition makes the badge
-                        // feel "discovered" rather than
-                        // appearing flat.
-                        .transition(.scale.combined(with: .opacity))
-                        .animation(.spring(response: 0.4, dampingFraction: 0.7), value: model.comments.count)
-                }
-                commentSortPicker
-            }
-            if let error = model.commentsErrorMessage {
-                // Show a retry button so the user can recover
-                // from a 风控 throttle or transient WBI failure
-                // without backing out of the video page.  The
-                // banner message itself stays generic — we
-                // don't know whether the cause is a stale cookie
-                // or server-side rate-limiting.
-                ErrorBanner(
-                    message: error,
-                    retry: {
-                        Haptics.tap()
-                        Task { await model.loadComments(repository: repository) }
-                    }
-                )
-            } else if model.commentsLoading && model.comments.isEmpty {
-                CommentSkeletonRows()
-            } else if model.comments.isEmpty {
-                ContentUnavailableView(
-                    "No public comments",
-                    systemImage: "text.bubble",
-                    description: Text("This video has no anonymous comments available right now.")
-                )
-                .frame(maxWidth: .infinity, minHeight: 150)
+private struct VideoCommentsSection: View {
+    @ObservedObject var model: VideoDetailViewModel
+    let repository: PaladalaRepository
+    let materialDesign: MaterialDesign
+    @Binding var storedCommentSort: String
+    @Binding var newCommentText: String
+    @Binding var isSubmittingComment: Bool
+
+    var body: some View {
+        HStack {
+            if model.commentsLoading {
+                ProgressView().controlSize(.small)
             } else {
-                commentInputField
-                    .padding(.bottom, 8)
-
-                ForEach(Array(model.comments.enumerated()), id: \.element.id) { _, comment in
+                let count = max(model.comments.count, model.commentsTotalCount)
+                Text("\(count > 0 ? count : model.detail.replyCount) 則評論")
+                    .font(.headline)
+                    .contentTransition(.numericText())
+            }
+            Spacer()
+            commentSortPicker
+        }
+        if let error = model.commentsErrorMessage {
+            ErrorBanner(message: error) {
+                Haptics.tap()
+                Task { await model.loadComments(repository: repository) }
+            }
+        } else if (model.isLoading || model.commentsLoading) && model.comments.isEmpty {
+            CommentSkeletonRows()
+        } else {
+            commentInputField
+            if model.comments.isEmpty {
+                ContentUnavailableView("暫無公開評論", systemImage: "text.bubble")
+                    .paladalaCardSurface(.liquidGlass)
+            } else {
+                ForEach(model.comments) { comment in
                     CommentRow(comment: comment, video: model.detail, repository: repository, model: model)
-                    if comment.id != model.comments.last?.id {
-                        Divider()
-                    }
                 }
                 loadMoreFooter
             }
         }
-        .background(isNative ? Color.clear : PaladalaTheme.paper)
     }
 
-    @State private var newCommentText = ""
-    @State private var isSubmittingComment = false
-
-    /// Footer shown at the bottom of the comment list. When the user
-    /// can scroll past the loaded items the auto-load trigger on the
-    /// outer `ScrollView` handles pagination; this footer covers the
-    /// case where the loaded 20 items fit entirely in the viewport
-    /// (no scroll possible) so the user can still request the next
-    /// batch explicitly. Also doubles as a manual retry target if the
-    /// auto-load hits a network error and stops firing.
-    @ViewBuilder
     private var commentSortPicker: some View {
         let selected = CommentSort(rawValue: storedCommentSort) ?? .hot
-        Menu {
+        return Menu {
             ForEach(CommentSort.allCases) { sort in
                 Button {
                     storedCommentSort = sort.rawValue
@@ -1931,21 +1863,16 @@ struct VideoDetailView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: PaladalaTheme.Spacing.xs) {
                 Text(selected.title)
                 Image(systemName: "chevron.down")
             }
-            .font(PaladalaTheme.FontRole.labelMono)
-            .foregroundStyle(PaladalaTheme.ink)
-            .textCase(.uppercase)
-            .padding(.vertical, 4)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(PaladalaTheme.ink)
-                    .frame(height: 1)
-            }
+            .font(.subheadline.weight(.medium))
         }
-        .accessibilityLabel("Comment sort order")
+        .paladalaButton()
+        .disabled(model.commentsLoading || model.commentsLoadingMore)
+        .accessibilityLabel("評論排序")
+        .accessibilityValue(selected.title)
     }
 
     private var loadMoreFooter: some View {
@@ -1971,7 +1898,7 @@ struct VideoDetailView: View {
                 }
                 .padding(.vertical, 12)
             } else if !model.comments.isEmpty {
-                Text("— 沒有更多評論了 —")
+                Text("已顯示所有評論")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity)
@@ -1981,12 +1908,15 @@ struct VideoDetailView: View {
     }
 
     private var commentInputField: some View {
-        HStack(spacing: 12) {
-            TextField("說點什麼…", text: $newCommentText)
-                .textFieldStyle(.roundedBorder)
-                .frame(minHeight: 36)
+        HStack(spacing: PaladalaTheme.Spacing.s) {
+            TextField("說點什麼…", text: $newCommentText, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...4)
+                .padding(.horizontal, PaladalaTheme.Spacing.l)
+                .padding(.vertical, PaladalaTheme.Spacing.s)
+                .frame(minHeight: 44)
+                .paladalaGlassSurface(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .disabled(isSubmittingComment)
-
             Button {
                 isSubmittingComment = true
                 Task {
@@ -2001,227 +1931,49 @@ struct VideoDetailView: View {
             } label: {
                 if isSubmittingComment {
                     ProgressView().controlSize(.small)
-                        .frame(minWidth: 52)
                 } else {
-                    Text(L10n.video.publish)
-                        .frame(minWidth: 52, minHeight: 32)
+                    Image(systemName: "arrow.up").font(.headline)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .disabled(newCommentText.isEmpty || isSubmittingComment)
+            .paladalaButton(prominent: true)
+            .controlSize(.large)
+            .accessibilityLabel(L10n.video.publish)
+            .disabled(newCommentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmittingComment)
         }
     }
+}
 
-    /// YouTube-style "推荐" rail. Horizontal scroll of
-    /// `model.relatedVideos` cards; tapping one pushes a new
-    /// `VideoDetailView` for that bvid (the parent
-    /// `NavigationStack` already handles the push via
-    /// `BiliVideo` as the navigation value).
-    private var relatedVideosSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("相關推薦")
-                    .font(PaladalaTheme.FontRole.sectionHeader)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .textCase(.uppercase)
-                Spacer()
-                if UserDefaults.standard.bool(forKey: "paladala.autoPlayNext") {
-                    Label("自動播放下一集", systemImage: "play.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(PaladalaTheme.biliPink)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(PaladalaTheme.biliPink)
-                        .foregroundStyle(PaladalaTheme.ink)
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(
-                                    PaladalaTheme.ink,
-                                    lineWidth: PaladalaTheme.hairlineWidth
-                                )
-                        }
-                }
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
-                    ForEach(Array(model.relatedVideos.enumerated()), id: \.element.id) { index, video in
-                        NavigationLink(value: video) {
-                            RelatedVideoCard(video: video, isNextUp: model.nextUpIndex == index)
-                                .frame(width: 200)
-                        }
-                        .buttonStyle(PaladalaPressBounceButtonStyle())
+private struct VideoRecommendationsSection: View {
+    @ObservedObject var model: VideoDetailViewModel
+    let repository: PaladalaRepository
+    @Binding var autoPlayNext: Bool
+
+    var body: some View {
+        if model.relatedVideos.isEmpty {
+            if model.isLoading || model.relatedVideosLoading {
+                ProgressView("正在載入推薦影片…")
+                    .frame(maxWidth: .infinity, minHeight: 140)
+            } else {
+                ContentUnavailableView {
+                    Label("暫無推薦影片", systemImage: "play.rectangle.on.rectangle")
+                } actions: {
+                    Button("重新載入") {
+                        Task { await model.loadRelatedVideos(repository: repository) }
                     }
+                    .buttonStyle(.bordered)
                 }
-                .padding(.horizontal, 2)
+                .paladalaCardSurface(.liquidGlass)
             }
-        }
-        .padding(.top, PaladalaTheme.Spacing.s)
-    }
-
-    /// YouTube-style "next up" overlay shown briefly when the
-    /// current video reaches its end and the user has the
-    /// auto-play queue populated. Shows the next-up cover +
-    /// title with a 5-second countdown; tapping the overlay
-    /// jumps to it immediately. Auto-dismisses when the
-    /// countdown hits zero — the parent view then either
-    /// navigates to the next-up (when `autoPlayNext` is on)
-    /// or hides the overlay.
-    @ViewBuilder
-    private var nextUpOverlay: some View {
-        if isShowingNextUp {
-            // PR-6 (M4): the overlay is now always rendered when
-            // the video ends.  When the related-queue is empty
-            // (`nextUpIndex == nil` or out of range) we still
-            // surface a "replay / back to feed" card so the user
-            // has somewhere to go from the end-of-video state
-            // instead of being stuck on the last frame.
-            let hasQueue: Bool = {
-                guard let next = model.nextUpIndex else { return false }
-                return next < model.relatedVideos.count
-            }()
-            VStack(spacing: 12) {
-                if hasQueue, let next = model.nextUpIndex,
-                   next < model.relatedVideos.count {
-                    let video = model.relatedVideos[next]
-                    Text("下一個影片")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                    CoverImage(url: video.coverURL)
-                        .frame(width: 200, height: 120)
-                        .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: PaladalaTheme.cornerStyle))
-                    Text(video.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
-                } else {
-                    Text("已經看完了")
-                        .font(.headline)
-                        .foregroundStyle(.white)
+        } else {
+            Toggle("自動播放下一集", isOn: $autoPlayNext)
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, PaladalaTheme.Spacing.xs)
+            ForEach(model.relatedVideos) { related in
+                NavigationLink(value: related) {
+                    RelatedVideoCard(video: related, isNextUp: related.id == model.nextUpVideoID)
                 }
-                HStack(spacing: 12) {
-                    if hasQueue {
-                        Button {
-                            Haptics.tap()
-                            advanceToNextUp()
-                        } label: {
-                            Label("立即播放", systemImage: "play.fill")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.white)
-                        .foregroundStyle(.black)
-                    } else {
-                        // PR-6 (M4) end-of-video replay path.  The
-                        // original code rendered the overlay only
-                        // when there was a queue; empty-queue
-                        // videos (very common — most older clips
-                        // have no related list) left the user
-                        // stranded.  Always offer replay + back.
-                        Button {
-                            Haptics.tap()
-                            playerController?.play()
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                isShowingNextUp = false
-                            }
-                        } label: {
-                            Label("重新播放", systemImage: "arrow.counterclockwise")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.white)
-                        .foregroundStyle(.black)
-                        Button {
-                            Haptics.tap()
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                isShowingNextUp = false
-                            }
-                            router.open(.home)
-                        } label: {
-                            Label("回到首頁", systemImage: "house.fill")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-                    }
-                }
-                if isCountingDownToNext && hasQueue {
-                    Text("\(nextUpCountdown) 秒後自動播放")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.7))
-                        .transition(.opacity)
-                }
+                .buttonStyle(PaladalaPressBounceButtonStyle())
             }
-            .padding(20)
-            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: PaladalaTheme.cornerStyle))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .transition(.opacity.combined(with: .scale(scale: 0.92)))
-        }
-    }
-
-    /// Helper invoked from both the "立即播放" button and the
-    /// countdown-timer expiry. Pops the next-up entry off the
-    /// queue, navigates to it, and resets the cursor.
-    private func advanceToNextUp() {
-        guard let video = model.consumeNextUp() else { return }
-        nextUpCountdownTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.22)) {
-            isShowingNextUp = false
-            isCountingDownToNext = false
-        }
-        router.openVideo(video)
-    }
-
-    /// End-of-stream handler. Subscribed to
-    /// `.paladalaVideoDidPlayToEnd`. Branches on the user's
-    /// `paladala.autoPlayNext` preference:
-    ///   - off: surface the overlay with no countdown; user
-    ///     must tap "立即播放" or "取消".
-    ///   - on: start a 5 s countdown that auto-advances.
-    ///
-    /// Skipped entirely when the recommendation queue is
-    /// empty (Bilibili returned no related videos) so the
-    /// user doesn't see an overlay with no actionable
-    /// content.
-    private func handleVideoDidEnd() {
-        nextUpCountdownTask?.cancel()
-        nextUpCountdown = Self.nextUpCountdownDuration
-        // PR-6 (M4): always render the end-overlay, even when the
-        // related-queue is empty.  Previously the early-return
-        // left the player frozen on the last frame with no CTA.
-        // The conditional inside the overlay (`hasQueue`) flips the
-        // body between "Replay + Back-to-feed" and the normal
-        // "立即播放 next" countdown.
-        let hasQueue = (model.nextUpIndex != nil)
-            && (model.nextUpIndex ?? 0) < model.relatedVideos.count
-        if !hasQueue {
-            // No queue → show the static "replay + return" card.
-            isCountingDownToNext = false
-            withAnimation(.easeInOut(duration: 0.22)) {
-                isShowingNextUp = true
-            }
-            return
-        }
-        withAnimation(.easeInOut(duration: 0.22)) {
-            isShowingNextUp = true
-            isCountingDownToNext = UserDefaults.standard.bool(forKey: "paladala.autoPlayNext")
-        }
-        guard isCountingDownToNext else { return }
-        nextUpCountdownTask = Task { @MainActor in
-            while nextUpCountdown > 0 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled else { return }
-                nextUpCountdown -= 1
-            }
-            advanceToNextUp()
         }
     }
 }
@@ -2234,76 +1986,42 @@ private struct CommentRow: View {
     @EnvironmentObject private var router: AppRouter
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ResilientImage(url: comment.avatarURL)
-            .frame(width: 36, height: 36)
-            .clipShape(Rectangle())
-            .overlay {
-                Rectangle()
-                    .strokeBorder(
-                        PaladalaTheme.ink,
-                        lineWidth: PaladalaTheme.borderWidth
-                    )
-            }
+        DiscussionCommentCard(comment: comment, openReplies: openReplies, like: likeComment) {
+            if !comment.replies.isEmpty || comment.replyCount > 0 {
+                VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+                    ForEach(comment.replies) { reply in
+                        NestedReplyRow(comment: reply)
+                    }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(comment.authorName)
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .foregroundStyle(PaladalaTheme.ink)
-                        .textCase(.uppercase)
-                        .lineLimit(1)
-                    Spacer()
-                    Button {
-                        Haptics.tap()
-                        Task {
-                            await model.performCommentAction(repository: repository, rpid: comment.id, actionType: "like")
-                            Haptics.success()
-                        }
-                    } label: {
-                        Label(comment.likeCount.compactCount, systemImage: "hand.thumbsup")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(PaladalaPressBounceButtonStyle())
-                }
-                
-                Button {
                     if comment.replyCount > 0 {
-                        router.openReplies(video: video, root: comment)
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(comment.message)
-                            .font(PaladalaTheme.FontRole.bodySmall)
-                            .foregroundStyle(PaladalaTheme.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .multilineTextAlignment(.leading)
-                        if !comment.replies.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ForEach(comment.replies) { reply in
-                                    NestedReplyRow(comment: reply)
-                                }
-                                if comment.replyCount > comment.replies.count {
-                                    Text("檢視全部 \(comment.replyCount) 條回覆 >")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(PaladalaTheme.biliPink)
-                                        .padding(.top, 2)
-                                }
-                            }
-                            .padding(.top, 2)
-                        } else if comment.replyCount > 0 {
-                            Text("檢視全部 \(comment.replyCount) 條回覆 >")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(PaladalaTheme.biliPink)
+                        HStack(spacing: PaladalaTheme.Spacing.s) {
+                            Text("檢視全部 \(comment.replyCount) 條回覆")
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.forward")
+                                .accessibilityHidden(true)
                         }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
                     }
                 }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(PaladalaTheme.Spacing.m)
+                .background(.quaternary, in: .rect(cornerRadius: PaladalaTheme.Spacing.m))
             }
         }
-        .padding(.vertical, PaladalaTheme.Spacing.m)
-        .accessibilityElement(children: .combine)
+    }
+
+    private var openReplies: (() -> Void)? {
+        guard comment.replyCount > 0 else { return nil }
+        return { router.openReplies(video: video, root: comment) }
+    }
+
+    private func likeComment() {
+        Haptics.tap()
+        Task {
+            await model.performCommentAction(repository: repository, rpid: comment.id, actionType: "like")
+            Haptics.success()
+        }
     }
 }
 
@@ -2311,54 +2029,56 @@ private struct NestedReplyRow: View {
     let comment: BiliComment
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
+            HStack(spacing: PaladalaTheme.Spacing.s) {
                 Text(comment.authorName)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                 if comment.likeCount > 0 {
+                    Spacer(minLength: 0)
                     Label(comment.likeCount.compactCount, systemImage: "hand.thumbsup")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
             Text(comment.message)
-                .font(.caption)
-                .foregroundStyle(.primary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10)
-        .background(PaladalaTheme.coolGray)
-        .overlay {
-            Rectangle()
-                .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
         }
     }
 }
 
 private struct CommentSkeletonRows: View {
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: PaladalaTheme.Spacing.m) {
             ForEach(0..<3, id: \.self) { _ in
-                HStack(alignment: .top, spacing: 10) {
-                    Rectangle()
-                        .fill(PaladalaTheme.coolGray)
-                        .frame(width: 36, height: 36)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Rectangle()
-                            .fill(PaladalaTheme.coolGray)
+                VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+                    HStack(spacing: PaladalaTheme.Spacing.s) {
+                        Circle()
+                            .fill(.quaternary)
+                            .frame(width: 36, height: 36)
+                        Capsule()
+                            .fill(.quaternary)
                             .frame(width: 120, height: 12)
-                        Rectangle()
-                            .fill(PaladalaTheme.coolGray)
-                            .frame(height: 12)
-                        Rectangle()
-                            .fill(PaladalaTheme.coolGray)
-                            .frame(width: 210, height: 12)
+                        Spacer(minLength: 0)
                     }
+                    .frame(minHeight: 44)
+
+                    Capsule()
+                        .fill(.quaternary)
+                        .frame(height: 12)
+                    Capsule()
+                        .fill(.quaternary)
+                        .frame(maxWidth: 210)
+                        .frame(height: 12)
                 }
+                .padding(PaladalaTheme.Spacing.m)
+                .paladalaCardSurface(.liquidGlass)
             }
         }
-        .redacted(reason: .placeholder)
+        .paladalaGlassGroup()
+        .accessibilityHidden(true)
     }
 }
 
@@ -2379,58 +2099,6 @@ private struct HeroDestinationModifier: ViewModifier {
     }
 }
 
-/// Attaches the two `onScrollGeometryChange` modifiers that drive
-/// the comment-pagination auto-load and the player-scale
-/// interpolation. Extracted so we can gate the whole modifier
-/// behind `if #available(iOS 18, *)` (the API was introduced in
-/// iOS 18) and keep `commentsScrollView` itself a simple
-/// `some View`. The iOS 17 build gets the scroll view without
-/// any of the geometry listeners — pagination falls back to the
-/// manual "加载更多评论" button in `loadMoreFooter`, and the
-/// player stays at its rest size.
-private struct CommentScrollGeometryModifier: ViewModifier {
-    let model: VideoDetailViewModel
-    let repository: PaladalaRepository
-    @Binding var playerScale: CGFloat
-    /// The player-shrink binding exists for the single-column
-    /// phone layout, where the player sits above the scroll
-    /// content. In the iPad split layout the player lives in a
-    /// separate column, so scrolling the comments panel must not
-    /// resize it.
-    var scalesPlayer: Bool = true
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18, *) {
-            content
-                .onScrollGeometryChange(for: CommentScrollSignal.self) { geometry in
-                    let hasScrolled = geometry.contentOffset.y > 1
-                    let isNearBottom = geometry.contentOffset.y + geometry.containerSize.height
-                        >= geometry.contentSize.height - 200
-                    return CommentScrollSignal(hasScrolled: hasScrolled, isNearBottom: isNearBottom)
-                } action: { _, signal in
-                    if signal.hasScrolled && signal.isNearBottom {
-                        Task { await model.loadMoreComments(repository: repository) }
-                    }
-                }
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    // Map offset 0..240pt to scale 1.0..0.5. The wider
-                    // the range, the gentler the shrink. We anchor at
-                    // 0.5 (not 0.0) so even at maximum scroll the
-                    // player is never smaller than 50% of the screen.
-                    let normalized = min(1.0, max(0.0, geometry.contentOffset.y / 240))
-                    return 1.0 - normalized * 0.5
-                } action: { _, newScale in
-                    guard scalesPlayer else { return }
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        playerScale = newScale
-                    }
-                }
-        } else {
-            content
-        }
-    }
-}
-
 /// Applies Liquid Glass background to the video detail toolbar.
 private struct VideoDetailToolbarGlassModifier: ViewModifier {
     let materialDesign: MaterialDesign
@@ -2444,78 +2112,58 @@ private struct VideoDetailToolbarGlassModifier: ViewModifier {
     }
 }
 
-/// One card in the "相关推荐" rail. Mirrors the
-/// `VideoCard` chrome but in a horizontal-card aspect —
-/// 16:9 cover + two-line title + meta line. When
-/// `isNextUp` is true the card gets a pink "下一个" pill
-/// so the user can see which video is queued for
-/// auto-play without expanding the overlay.
+/// A compact row fits both the narrow side panel and the phone feed.
 private struct RelatedVideoCard: View {
     let video: BiliVideo
     let isNextUp: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .topLeading) {
-                // See `VideoCard.coverImage` for the sizing story.
-                // Same Rectangle() + .aspectRatio(16/10, .fit) +
-                // overlay pattern — applying `.fill` directly to
-                // CoverImage was the pre-2d1105d1 bug that collapsed
-                // the cell height in the "下一个" rail.
-                Rectangle()
-                    .fill(.clear)
-                    .aspectRatio(16 / 10, contentMode: .fit)
-                    .frame(maxWidth: .infinity)
-                    .overlay(
-                        CoverImage(url: video.coverURL)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    )
-                    .clipped()
-                    .clipShape(Rectangle())
-                if video.duration > 0 {
-                    Text(video.duration.mmss)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(.black.opacity(0.72))
-                        .padding(6)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: PaladalaTheme.Spacing.s))
+            : AnyLayout(HStackLayout(spacing: PaladalaTheme.Spacing.m))
+        layout {
+            Rectangle()
+                .fill(.clear)
+                .aspectRatio(16.0 / 9, contentMode: .fit)
+                .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : 132)
+                .overlay { ResilientImage(url: video.coverURL, maximumPixelSize: 480) }
+                .clipShape(.rect(cornerRadius: 10))
+                .overlay(alignment: .bottomTrailing) {
+                    if video.duration > 0 {
+                        Text(video.duration.mmss)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .padding(5)
+                    }
                 }
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
                 if isNextUp {
-                    Text("下一個")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(PaladalaTheme.biliPink)
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(
-                                    PaladalaTheme.ink,
-                                    lineWidth: PaladalaTheme.hairlineWidth
-                                )
-                        }
-                        .padding(6)
+                    Label("接下來播放", systemImage: "play.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
                 }
-            }
-            Text(video.title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-            HStack(spacing: 6) {
+                Text(video.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                    .multilineTextAlignment(.leading)
                 Text(video.ownerName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Text("·")
-                Label(video.viewCount.compactCount, systemImage: "play.fill")
+                Label(video.viewCount.compactCount, systemImage: "play")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(8)
+        .padding(PaladalaTheme.Spacing.s)
         .paladalaCardSurface(.liquidGlass)
+        .contentShape(.rect(cornerRadius: PaladalaTheme.cardRadius))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -2528,22 +2176,25 @@ private struct RelatedVideoCard: View {
 /// contract used elsewhere in the app for transient chrome.
 private struct CoinToastBanner: View {
     let text: String
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: PaladalaTheme.Spacing.s) {
             Image(systemName: "bitcoinsign.circle.fill")
-                .foregroundStyle(.white)
+                .foregroundStyle(.tint)
             Text(text)
                 .font(.footnote.weight(.semibold))
                 .lineLimit(2)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, PaladalaTheme.Spacing.m)
+        .padding(.vertical, PaladalaTheme.Spacing.s)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .foregroundStyle(.white)
+        .paladalaCardSurface(
+            .liquidGlass,
+            cornerRadius: PaladalaTheme.Spacing.m,
+            stroke: PaladalaTheme.biliPink.opacity(0.45)
+        )
+        .foregroundStyle(.primary)
     }
 }
 
@@ -2641,24 +2292,5 @@ private struct ResumePromptSheetModifier: ViewModifier {
             .presentationDragIndicator(.visible)
             .paladalaSheetGlass()
         }
-    }
-}
-
-
-/// Curved corner line for the player resize grip — mirrors the
-/// rounded corner of the video surface, like the resize
-/// affordance curve on macOS window corners.
-private struct CornerResizeAffordance: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        // Arc hugging the bottom-right corner radius.
-        path.addArc(
-            center: CGPoint(x: rect.minX, y: rect.minY),
-            radius: rect.width,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
-        )
-        return path
     }
 }

@@ -91,6 +91,228 @@ final class PaladalaTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.metrics.lastPath, "/x/web-interface/newlist")
     }
 
+    func test_playbackTransportTimeoutDoesNotTryLowerQualities() async throws {
+        let session = makeStubSession { request in
+            if request.url?.path == "/x/web-interface/nav" {
+                return Self.playbackNavResponse(for: request)
+            }
+            XCTAssertEqual(Self.playbackQuality(in: request), "80")
+            throw URLError(.timedOut)
+        }
+        defer { session.invalidateAndCancel() }
+
+        do {
+            _ = try await BilibiliAPIClient(session: session).playbackURL(bvid: "BVfixture", cid: 1)
+            XCTFail("Expected the transport timeout to propagate")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(StubURLProtocol.metrics.lastPath, "/x/player/wbi/playurl")
+    }
+
+    func test_playbackQualityGateStillTriesTheNextQuality() async throws {
+        let session = makeStubSession { request in
+            if request.url?.path == "/x/web-interface/nav" {
+                return Self.playbackNavResponse(for: request)
+            }
+            let (response, _) = Self.response(statusCode: 200, for: request)
+            switch Self.playbackQuality(in: request) {
+            case "80":
+                return (response, Data(#"{"code":-62004,"message":"VIP required"}"#.utf8))
+            case "64":
+                return (response, Data(#"{"code":0,"data":{"h5_url":"https://example.com/video.m3u8"}}"#.utf8))
+            default:
+                XCTFail("Unexpected playback quality")
+                return Self.response(statusCode: 404, for: request)
+            }
+        }
+        defer { session.invalidateAndCancel() }
+
+        let playback = try await BilibiliAPIClient(session: session).playbackURL(bvid: "BVfixture", cid: 1)
+        XCTAssertEqual(playback.fallbackURL?.absoluteString, "https://example.com/video.m3u8")
+    }
+
+    func test_playbackSelectsEquivalentHEVCForAffectedAVC() async throws {
+        let dash = try await dashPlayback()
+        XCTAssertEqual(dash.video.codecs, "hvc1.1.6.L120.90")
+        XCTAssertEqual(dash.video.qualityId, 32)
+        XCTAssertEqual(dash.video.width, 852)
+        XCTAssertEqual(dash.video.height, 480)
+        XCTAssertEqual(dash.video.baseURL.lastPathComponent, "hevc.m4s")
+        XCTAssertEqual(dash.video.backupURLs.first?.host, "backup.example.com")
+        XCTAssertEqual(dash.video.indexRange?.offset, 1083)
+        XCTAssertEqual(dash.video.initializationRange.length, 3559)
+        XCTAssertEqual(dash.video.mediaStartOffset, 3559)
+        XCTAssertEqual(dash.audio?.codecs, "mp4a.40.2")
+        XCTAssertEqual(dash.audio?.baseURL.lastPathComponent, "audio.m4s")
+        let lowAudio = try await dashPlayback(audioQuality: 30216)
+        XCTAssertEqual(lowAudio.video.codecs, "hvc1.1.6.L120.90")
+        XCTAssertEqual(lowAudio.audio?.qualityId, 30216)
+    }
+
+    func test_playbackKeepsOrdinaryAVCAndHighResolutionAVC() async throws {
+        let ordinary = try await dashPlayback(avc: "avc1.64001F")
+        XCTAssertEqual(ordinary.video.codecs, "avc1.64001F")
+        XCTAssertEqual(ordinary.video.mediaStartOffset, 3393)
+        let hd = try await dashPlayback(height: 720, hevcHeight: 720)
+        XCTAssertEqual(hd.video.codecs, "avc1.640033")
+    }
+
+    func test_playbackDoesNotSwapToAnIncompatibleHEVCTrack() async throws {
+        let otherQuality = try await dashPlayback(hevcQuality: 16)
+        let otherSize = try await dashPlayback(hevcHeight: 360)
+        let main10 = try await dashPlayback(hevc: "hvc1.2.4.L120.90")
+        let missingIndex = try await dashPlayback(hevcIndex: "")
+        let overlappingIndex = try await dashPlayback(hevcIndex: "917-3392")
+        for dash in [otherQuality, otherSize, main10, missingIndex, overlappingIndex] {
+            XCTAssertEqual(dash.video.codecs, "avc1.640033")
+            XCTAssertEqual(dash.video.baseURL.lastPathComponent, "avc.m4s")
+            XCTAssertEqual(dash.video.mediaStartOffset, 3393)
+        }
+    }
+
+    private func dashPlayback(
+        avc: String = "avc1.640033", height: Int = 480,
+        hevc: String = "hvc1.1.6.L120.90", hevcQuality: Int = 32,
+        hevcHeight: Int = 480, hevcIndex: String = "1083-3558", audioQuality: Int = 30280
+    ) async throws -> BiliDashSource {
+        let body = """
+        {"code":0,"data":{"dash":{"duration":12000,"video":[
+          {"id":32,"width":852,"height":\(height),"codecs":"\(avc)",
+           "baseUrl":"https://example.com/avc.m4s",
+           "SegmentBase":{"Initialization":"0-916","indexRange":"917-3392"}},
+          {"id":\(hevcQuality),"width":852,"height":\(hevcHeight),"codecs":"\(hevc)",
+           "baseUrl":"https://example.com/hevc.m4s","backupUrl":["https://backup.example.com/hevc.m4s"],
+           "SegmentBase":{"Initialization":"0-1082","indexRange":"\(hevcIndex)"}}
+        ],"audio":[
+          {"id":30216,"bandwidth":64000,"codecs":"mp4a.40.2","baseUrl":"https://example.com/low.m4s",
+           "SegmentBase":{"Initialization":"0-601","indexRange":"602-851"}},
+          {"id":30280,"bandwidth":192000,"codecs":"mp4a.40.2","baseUrl":"https://example.com/audio.m4s",
+           "SegmentBase":{"Initialization":"0-600","indexRange":"601-850"}}
+        ]}}}
+        """
+        let session = makeStubSession { request in
+            if request.url?.path == "/x/web-interface/nav" {
+                return Self.playbackNavResponse(for: request)
+            }
+            let (response, _) = Self.response(statusCode: 200, for: request)
+            return (response, Data(body.utf8))
+        }
+        defer { session.invalidateAndCancel() }
+        let source = try await BilibiliAPIClient(session: session).playbackURL(
+            bvid: "BVfixture", cid: 1, preferredAudioQuality: audioQuality
+        )
+        return try XCTUnwrap(source.dash)
+    }
+
+    @MainActor
+    func test_searchShowsVideosWhileUserSearchIsPendingAndCancelsTheOldQuery() async throws {
+        let oldUsersStarted = DispatchSemaphore(value: 0)
+        let releaseOldUsers = DispatchSemaphore(value: 0)
+        let session = makeStubSession { request in
+            let body: String
+            if request.url?.path == "/x/web-interface/nav" {
+                body = #"{"data":{"wbi_img":{"img_url":"https://example.com/fixture-img.png","sub_url":"https://example.com/fixture-sub.png"}}}"#
+            } else {
+                let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+                let keyword = query?.first { $0.name == "keyword" }?.value
+                let type = query?.first { $0.name == "search_type" }?.value
+                switch (keyword, type) {
+                case ("first", "bili_user"):
+                    oldUsersStarted.signal()
+                    _ = releaseOldUsers.wait(timeout: .now() + 10)
+                    body = #"{"code":0,"data":{"result":[{"mid":101,"uname":"First user"}]}}"#
+                case ("first", "video"):
+                    body = #"{"code":0,"data":{"result":[{"bvid":"BVFirst","title":"First video"}]}}"#
+                case ("second", "bili_user"):
+                    body = #"{"code":0,"data":{"result":[{"mid":102,"uname":"Second user"}]}}"#
+                case ("second", "video"):
+                    body = #"{"code":0,"data":{"result":[{"bvid":"BVSecond","title":"Second video"}]}}"#
+                default:
+                    XCTFail("Unexpected search request \(request.url?.absoluteString ?? "")")
+                    return Self.response(statusCode: 404, for: request)
+                }
+            }
+            let (response, _) = Self.response(statusCode: 200, for: request)
+            return (response, Data(body.utf8))
+        }
+        defer {
+            releaseOldUsers.signal()
+            session.invalidateAndCancel()
+        }
+
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        let model = HomeViewModel()
+        let first = try XCTUnwrap(model.submitSearch(" first ", repository: repository))
+        await waitForSearchState {
+            !model.videos.isEmpty && oldUsersStarted.wait(timeout: .now()) == .success
+        }
+        XCTAssertEqual(model.videos.map(\.title), ["First video"])
+        XCTAssertFalse(model.isLoading)
+        XCTAssertTrue(model.isLoadingSearchUsers)
+
+        let second = try XCTUnwrap(model.submitSearch("second", repository: repository))
+        await second.value
+        await first.value
+        await waitForSearchState { StubURLProtocol.metrics.cancelled > 0 }
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertEqual(model.submittedSearchQuery, "second")
+        XCTAssertEqual(model.videos.map(\.title), ["Second video"])
+        XCTAssertEqual(model.searchUsers.map(\.mid), [102])
+        XCTAssertFalse(model.isLoadingSearchUsers)
+    }
+
+    @MainActor
+    func test_searchSuggestionsCancelThePreviousEditAndDeduplicateDisplayNames() async {
+        let oldSuggestionStarted = DispatchSemaphore(value: 0)
+        let releaseOldSuggestion = DispatchSemaphore(value: 0)
+        let session = makeStubSession { request in
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+            let term = query?.first { $0.name == "term" }?.value
+            let body: String
+            switch term {
+            case "first":
+                oldSuggestionStarted.signal()
+                _ = releaseOldSuggestion.wait(timeout: .now() + 10)
+                body = #"{"result":{"tag":[{"name":"old suggestion"}]}}"#
+            case "second":
+                body = #"{"result":{"tag":[{"name":"<em>second</em>"},{"name":"second"}]}}"#
+            default:
+                XCTFail("Unexpected suggestion request \(request.url?.absoluteString ?? "")")
+                return Self.response(statusCode: 404, for: request)
+            }
+            let (response, _) = Self.response(statusCode: 200, for: request)
+            return (response, Data(body.utf8))
+        }
+        defer {
+            releaseOldSuggestion.signal()
+            session.invalidateAndCancel()
+        }
+
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        let model = HomeViewModel()
+        model.updateSearchQuery("first", repository: repository)
+        await waitForSearchState { oldSuggestionStarted.wait(timeout: .now()) == .success }
+
+        model.updateSearchQuery("second", repository: repository)
+        await waitForSearchState {
+            model.searchSuggestions == ["second"] && StubURLProtocol.metrics.cancelled > 0
+        }
+        model.updateSearchQuery(" ", repository: repository)
+        XCTAssertTrue(model.searchSuggestions.isEmpty)
+    }
+
+    @MainActor
+    private func waitForSearchState(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for search state")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
 
     func test_rateLimitBackoffStopsWhenRequestTaskIsCancelled() async {
         let session = makeStubSession { request in
@@ -167,6 +389,49 @@ final class PaladalaTests: XCTestCase {
         XCTAssertEqual(provider.callCount, 1)
         XCTAssertEqual(metrics.lastCookie, "bili_jct=token=value; SESSDATA=account-a")
         XCTAssertTrue(metrics.lastBody?.contains("csrf=token%3Dvalue") == true)
+    }
+
+    func test_videoActionsUseTheWebEndpointsAndActiveAccount() async throws {
+        let session = makeStubSession { request in
+            if request.url?.path == "/x/web-interface/archive/relation" {
+                XCTAssertEqual(request.httpMethod, "GET")
+                let url = try XCTUnwrap(request.url)
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                XCTAssertEqual(query?.first { $0.name == "bvid" }?.value, "BV1fixture")
+                let (response, _) = Self.response(statusCode: 200, for: request)
+                return (response, Data(#"{"code":0,"data":{"like":true}}"#.utf8))
+            }
+            XCTAssertEqual(request.httpMethod, "POST")
+            return Self.emptySuccessResponse(for: request)
+        }
+        defer { session.invalidateAndCancel() }
+
+        let client = BilibiliAPIClient(session: session)
+        let cookie = "SESSDATA=fixture; bili_jct=test=csrf; buvid3=fixture"
+        client.cookieProvider = { cookie }
+        let repository = PaladalaRepository(apiClient: client)
+        let video = BiliVideo(
+            bvid: "BV1fixture", aid: 42, cid: 1, title: "Fixture", ownerName: "",
+            coverURL: nil, duration: 0, viewCount: 0, danmakuCount: 0,
+            likeCount: 0, description: "", ownerMid: 0
+        )
+
+        let liked = try await repository.isVideoLiked(video: video)
+        XCTAssertTrue(liked)
+        XCTAssertEqual(StubURLProtocol.metrics.lastCookie, cookie)
+
+        try await repository.likeVideo(video: video, action: 2)
+        XCTAssertEqual(StubURLProtocol.metrics.lastPath, "/x/web-interface/archive/like")
+        XCTAssertEqual(StubURLProtocol.metrics.lastBody, "aid=42&csrf=test%3Dcsrf&like=2")
+
+        try await repository.addToFavorites(video: video, folderID: 5_000_000_001)
+        XCTAssertEqual(StubURLProtocol.metrics.lastPath, "/x/v3/fav/resource/deal")
+        XCTAssertEqual(StubURLProtocol.metrics.lastCookie, cookie)
+        XCTAssertEqual(
+            StubURLProtocol.metrics.lastBody,
+            "add_media_ids=5000000001&csrf=test%3Dcsrf&rid=42&type=2"
+        )
+        XCTAssertEqual(StubURLProtocol.metrics.started, 3)
     }
 
     func test_sessionExpiryCallbackIsLatchedAndDeliveredOnMainActor() async {
@@ -319,6 +584,18 @@ final class PaladalaTests: XCTestCase {
         return (response, Data(#"{"code":0,"message":"OK","data":{"items":[]}}"#.utf8))
     }
 
+    private static func playbackNavResponse(for request: URLRequest) -> (HTTPURLResponse, Data) {
+        let (response, _) = response(statusCode: 200, for: request)
+        let body = #"{"data":{"wbi_img":{"img_url":"https://example.com/fixture-img.png","sub_url":"https://example.com/fixture-sub.png"}}}"#
+        return (response, Data(body.utf8))
+    }
+
+    private static func playbackQuality(in request: URLRequest) -> String? {
+        guard let url = request.url else { return nil }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .first(where: { $0.name == "qn" })?.value
+    }
+
     private static func emptySuccessResponse(
         for request: URLRequest
     ) -> (HTTPURLResponse, Data) {
@@ -426,7 +703,7 @@ private final class AuthFailureProbe: @unchecked Sendable {
 }
 
 private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
-    typealias Handler = @Sendable (URLRequest) -> (HTTPURLResponse, Data)
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
     private struct State {
         var delay: TimeInterval = 0
@@ -489,13 +766,18 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
         }
         let urlProtocol = self
         let item = DispatchWorkItem {
-            let (response, data) = handler(urlProtocol.request)
+            let result = Result { try handler(urlProtocol.request) }
             let isCancelled = Self.lock.withLock { urlProtocol.workItem?.isCancelled == true }
             if isCancelled { return }
             Self.lock.withLock { Self.state.finished += 1 }
-            urlProtocol.client?.urlProtocol(urlProtocol, didReceive: response, cacheStoragePolicy: .notAllowed)
-            urlProtocol.client?.urlProtocol(urlProtocol, didLoad: data)
-            urlProtocol.client?.urlProtocolDidFinishLoading(urlProtocol)
+            switch result {
+            case .success(let (response, data)):
+                urlProtocol.client?.urlProtocol(urlProtocol, didReceive: response, cacheStoragePolicy: .notAllowed)
+                urlProtocol.client?.urlProtocol(urlProtocol, didLoad: data)
+                urlProtocol.client?.urlProtocolDidFinishLoading(urlProtocol)
+            case .failure(let error):
+                urlProtocol.client?.urlProtocol(urlProtocol, didFailWithError: error)
+            }
         }
         workItem = item
         DispatchQueue.global().asyncAfter(deadline: .now() + configuration.0, execute: item)
@@ -526,5 +808,45 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
             data.append(buffer, count: read)
         }
         return String(data: data, encoding: .utf8)
+    }
+}
+
+@MainActor
+final class DownloadBackgroundGraceTests: XCTestCase {
+    @Published private var states: [String: VideoDownloadState] = [:]
+
+    func testLastTransferEndsGraceEvenIfFailedRowsRemain() {
+        states = ["video": .downloading(progress: 0), "audio": .downloading(progress: 0)]
+        var ended: [UIBackgroundTaskIdentifier] = []
+        let token = UIBackgroundTaskIdentifier(rawValue: 41)
+        let grace = DownloadBackgroundGrace(states: $states, begin: { _ in token }, end: { ended.append($0) })
+        states["video"] = .failed(message: "Offline")
+        states["audio"] = .downloading(progress: 0.75)
+        XCTAssertTrue(ended.isEmpty)
+        states["audio"] = nil
+        XCTAssertEqual(ended, [token])
+        grace.finish()
+        XCTAssertEqual(ended, [token])
+    }
+
+    func testExpiredGraceCannotEndTheNextBackgroundGrant() {
+        states = ["video": .downloading(progress: 0)]
+        var expire: (@MainActor @Sendable () -> Void)?
+        var ended: [UIBackgroundTaskIdentifier] = []
+        let first = UIBackgroundTaskIdentifier(rawValue: 41)
+        let second = UIBackgroundTaskIdentifier(rawValue: 42)
+        let old = DownloadBackgroundGrace(
+            states: $states, begin: { expire = $0; return first }, end: { ended.append($0) }
+        )
+        expire?()
+        let current = DownloadBackgroundGrace(
+            states: $states, begin: { _ in second }, end: { ended.append($0) }
+        )
+        old.finish()
+        expire?()
+        XCTAssertEqual(ended, [first])
+        current.finish()
+        states.removeAll()
+        XCTAssertEqual(ended, [first, second])
     }
 }

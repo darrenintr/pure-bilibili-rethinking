@@ -187,7 +187,7 @@ struct HistoryListView: View {
                 )
                     .paladalaListRowChrome()
             }
-            ForEach(Array(model.items.enumerated()), id: \.element.id) { index, entry in
+            ForEach(model.items) { entry in
                 Button {
                     Haptics.tap()
                     var video = entry.video
@@ -227,7 +227,7 @@ struct HistoryListView: View {
                     .tint(PaladalaTheme.biliPink)
                 }
                 .onAppear {
-                    if index >= max(0, model.items.count - 5) {
+                    if model.items.isNearEnd(entry, within: 5) {
                         Task { await model.loadMore(repository: repository) }
                     }
                 }
@@ -374,7 +374,7 @@ struct FavoriteFolderVideosView: View {
                 )
                     .paladalaListRowChrome()
             }
-            ForEach(Array(model.videos.enumerated()), id: \.element.id) { index, video in
+            ForEach(model.videos) { video in
                 Button {
                     Haptics.tap()
                     router.openVideo(video)
@@ -384,7 +384,7 @@ struct FavoriteFolderVideosView: View {
                 .buttonStyle(PaladalaPressBounceButtonStyle())
                 .paladalaListRowChrome()
                 .onAppear {
-                    if index >= max(0, model.videos.count - 5) {
+                    if model.videos.isNearEnd(video, within: 5) {
                         Task { await model.loadMore(repository: repository, mediaID: folder.id) }
                     }
                 }
@@ -409,43 +409,15 @@ private struct FavoriteFolderRow: View {
     let folder: FavoriteFolderSummary
 
     var body: some View {
-        let isNative = PaladalaTheme.usesNativeLayout
-        Group {
-            if isNative {
-                rowContent
-            } else {
-                rowContent
-                    .padding(PaladalaTheme.Spacing.m)
-                    .paladalaStreetPanel(fill: PaladalaTheme.paper)
-            }
-        }
-    }
-
-    private var rowContent: some View {
-        let isNative = PaladalaTheme.usesNativeLayout
-        return HStack(spacing: 12) {
+        HStack(spacing: PaladalaTheme.Spacing.m) {
             ResilientImage(url: folder.coverURL, maximumPixelSize: 360)
                 .frame(width: 88, height: 56)
-                .clipShape(
-                    RoundedRectangle(
-                        cornerRadius: isNative ? 8 : 0,
-                        style: .continuous
-                    )
-                )
-                .overlay {
-                    if !isNative {
-                        Rectangle()
-                            .strokeBorder(
-                                PaladalaTheme.ink,
-                                lineWidth: PaladalaTheme.borderWidth
-                            )
-                    }
-                }
-            VStack(alignment: .leading, spacing: 4) {
+                .clipShape(.rect(cornerRadius: PaladalaTheme.Spacing.s))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
                 Text(folder.title)
-                    .font(isNative ? .headline : PaladalaTheme.FontRole.cardTitle)
-                    .foregroundStyle(isNative ? .primary : PaladalaTheme.ink)
-                    .textCase(isNative ? nil : .uppercase)
+                    .font(PaladalaTheme.FontRole.cardTitle)
+                    .foregroundStyle(.primary)
                     .lineLimit(2)
                 Text("\(folder.mediaCount) 個內容")
                     .font(.caption)
@@ -457,6 +429,8 @@ private struct FavoriteFolderRow: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -465,49 +439,21 @@ private struct VideoListRow: View {
     let subtitle: String
 
     var body: some View {
-        let isNative = PaladalaTheme.usesNativeLayout
-        Group {
-            if isNative {
-                rowContent
-            } else {
-                rowContent
-                    .padding(PaladalaTheme.Spacing.m)
-                    .paladalaStreetPanel(fill: PaladalaTheme.paper)
-            }
-        }
-    }
-
-    private var rowContent: some View {
-        let isNative = PaladalaTheme.usesNativeLayout
-        return HStack(spacing: 12) {
+        HStack(spacing: PaladalaTheme.Spacing.m) {
             ResilientImage(url: video.coverURL, maximumPixelSize: 480)
                 .frame(width: 112, height: 70)
-                .clipShape(
-                    RoundedRectangle(
-                        cornerRadius: isNative ? 8 : 0,
-                        style: .continuous
-                    )
-                )
-                .overlay {
-                    if !isNative {
-                        Rectangle()
-                            .strokeBorder(
-                                PaladalaTheme.ink,
-                                lineWidth: PaladalaTheme.borderWidth
-                            )
-                    }
-                }
-            VStack(alignment: .leading, spacing: 6) {
+                .clipShape(.rect(cornerRadius: PaladalaTheme.Spacing.s))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
                 Text(video.title)
-                    .font(isNative ? .headline : PaladalaTheme.FontRole.cardTitle)
-                    .foregroundStyle(isNative ? .primary : PaladalaTheme.ink)
-                    .textCase(isNative ? nil : .uppercase)
+                    .font(PaladalaTheme.FontRole.cardTitle)
+                    .foregroundStyle(.primary)
                     .lineLimit(2)
                 Text(subtitle)
-                    .font(isNative ? .subheadline : PaladalaTheme.FontRole.labelMono)
-                    .foregroundStyle(isNative ? .secondary : PaladalaTheme.mutedInk)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                HStack(spacing: 10) {
+                HStack(spacing: PaladalaTheme.Spacing.s) {
                     Label(video.viewCount.compactCount, systemImage: "play.fill")
                     Label(video.danmakuCount.compactCount, systemImage: "text.bubble")
                     Label(video.replyCount.compactCount, systemImage: "text.bubble.fill")
@@ -516,5 +462,7 @@ private struct VideoListRow: View {
                 .foregroundStyle(.secondary)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }

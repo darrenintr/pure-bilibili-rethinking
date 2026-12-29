@@ -52,11 +52,11 @@ final class WatchSession {
         self.isActive = isActive
     }
 
-    /// Begin reporting.  Sends `progress=0` immediately, then
+    /// Begin reporting.  Sends the starting position immediately, then
     /// every `reportInterval` seconds.  Idempotent — calling
     /// `start` while already running is a no-op so SwiftUI
     /// re-renders don't queue duplicate timers.
-    func start() {
+    func start(at position: Double = 0) {
         guard timer == nil else { return }
         guard aid > 0, cid > 0 else {
             // The video either came from a feed entry that
@@ -71,7 +71,7 @@ final class WatchSession {
         // Fire the first report immediately so the watch shows
         // up in the history list even if the user only watches
         // for <30s.
-        fire(progress: 0)
+        fire(progress: Int(max(0, position.rounded())))
         timer = Timer.scheduledTimer(
             withTimeInterval: Self.reportInterval,
             repeats: true

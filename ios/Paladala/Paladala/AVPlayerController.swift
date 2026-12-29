@@ -2,33 +2,9 @@
 //  AVPlayerController.swift
 //  Paladala
 //
-//  `PlayerController` powered by `AVPlayer` + a 127.0.0.1-local
-//  HLS proxy (`LocalHLSProxyServer`).  Replaces the previous
-//  AliPlayer / VLC paths so the app no longer depends on any
-//  third-party player SDK.
-//
-//  Why this shape
-//  --------------
-//  * The controller owns the `AVPlayer` and the published state
-//    (`currentTime`, `duration`, `isPlaying`, `isBuffering`,
-//    `networkSpeed`) that the rest of the app reads.  `WatchSession`
-//    samples `currentTime` and `isPlaying` every 30 seconds.
-//  * The view layer is now AVKit — `VideoPlayer` for the inline
-//    surface and a thin `UIViewControllerRepresentable` around
-//    `AVPlayerViewController` for the fullscreen surface.  Both
-//    bind to the same `AVPlayer`, so the inline ↔ fullscreen
-//    transition keeps the playhead continuous.  Play, pause, and
-//    seek are all driven by the system UI; the controller no
-//    longer exposes custom `play` / `pause` / `seek` methods.
-//  * VOD DASH playback is fed to AVPlayer as
-//    `http://127.0.0.1:NNNN/playlist.m3u8`.  The proxy server
-//    synthesises a master + child playlists from the B站 DASH
-//    payload, and proxies the underlying m4s segments with the
-//    right `Referer`.
-//  * Live HLS and legacy `durl` MP4 are played directly via
-//    `AVURLAsset` with the `Referer` header injected.  AVPlayer
-//    consumes HLS natively, so the proxy is unnecessary for
-//    that case.
+//  Remote DASH uses in-memory HLS playlists and CDN byte ranges. A failed
+//  direct session switches once to loopback HLS on the same AVPlayer.
+//  Native HLS, MP4 and downloaded compositions keep their own asset paths.
 //
 
 import AVFoundation
@@ -225,6 +201,40 @@ final class PlayerController: ObservableObject {
 
     // MARK: seek state machine (PR-A Group 1)
 
+    /// Native transport controls can pause without calling pause().
+    /// Read AVPlayer itself whenever there is a real playback item.
+    var transportIsActive: Bool {
+        if playbackState == .preparing { return wantsToPlay }
+        return player.rate > 0 || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+    }
+
+    var continuationTime: Double {
+        if let pendingUserSeek { return pendingUserSeek }
+        if let retryRestoreTime { return retryRestoreTime }
+        if let activeSeekTarget { return activeSeekTarget }
+        let live = player.currentTime().seconds
+        if live.isFinite && live >= 0 {
+            // A failed direct item can still have a more precise timestamp
+            // than the last published sample. Some failures reset it to zero.
+            if player.currentItem?.status == .readyToPlay ||
+                (directSession != nil && player.currentItem?.status == .failed && live > 0) {
+                return live
+            }
+        }
+        return currentTime
+    }
+
+    /// Surface transitions may restore transport, never trigger replay.
+    func resumeIfNotFinished() {
+        guard timeObserver != nil, playerError == nil,
+              !Self.hasReachedEnd(currentTime: continuationTime,
+                                  duration: player.currentItem?.duration.seconds ?? duration)
+        else { return }
+        wantsToPlay = true
+        if player.currentItem != nil && player.rate == 0 { resumeAtSelectedRate() }
+        if isBuffering { armStallWatchdog() }
+    }
+
     /// `true` while an `AVPlayer.seek(to:)` is in flight.  Used
     /// by the prolonged-stall watchdog (`stallTimerTask`) and
     /// by `armStallWatchdog()` to suppress the 10-second stall
@@ -245,14 +255,7 @@ final class PlayerController: ObservableObject {
     /// newer in-flight seek.
     internal private(set) var seekGeneration: UInt64 = 0
 
-    /// Snapshot of the user's playhead at the moment
-    /// `retryPlayback()` was called, consumed by
-    /// `startPlaybackSession(item:)` to seek back after the
-    /// proxy re-init completes.  Populated only on the VOD
-    /// DASH (proxy) path per PR-A architectural decision D4 —
-    /// live / legacy MP4 playback restarts from 0.  Declared
-    /// here for proximity to the other seek state; the actual
-    /// snapshot/restore logic lands in Group 4.
+    /// Keep a VOD retry snapshot until an item successfully binds.
     internal private(set) var retryRestoreTime: Double?
 
     /// Snapshot of a user-initiated seek (`seek(to:)` /
@@ -265,6 +268,7 @@ final class PlayerController: ObservableObject {
     /// "Continue from MM:SS" tap (which fires before the proxy
     /// load completes) silently drops the user's intent.
     internal private(set) var pendingUserSeek: Double?
+    private var activeSeekTarget: Double?
 
     /// **PR-A Group 5**: test-only setter for `retryRestoreTime`.
     /// Production code only writes this field from
@@ -343,6 +347,7 @@ final class PlayerController: ObservableObject {
     /// does).
     let player: AVPlayer
     private var playerItem: AVPlayerItem
+    @Published private(set) var presentationSize: CGSize = .zero
     /// Backing media for the player item.  Typed as the broad
     /// `AVAsset` so the composition path (an
     /// `AVMutableComposition` of two local mp4 tracks) and the
@@ -360,22 +365,23 @@ final class PlayerController: ObservableObject {
     /// (live / legacy MP4) paths reuse `asset` directly and
     /// don't read this.
     private let originalPlayback: BiliPlayback
-    /// `true` if this controller is fed by the local HLS proxy
-    /// (the VOD DASH path).  When `false`, the asset is a direct
-    /// `AVURLAsset` (live HLS or legacy MP4) or an
-    /// `AVMutableComposition` of merged local mp4 tracks; the
-    /// proxy is not involved.
-    ///
-    /// `internal private(set) var` so Group 5 tests can read
-    /// the proxy-vs-direct routing without exposing mutation.
-    /// The init-time assignment `self.usesProxy = usesProxy`
-    /// works identically for `let` and `var`.
-    internal private(set) var usesProxy: Bool
+    enum DASHMode {
+        case automatic
+        case proxyOnly
+    }
+
+    private let needsDASHPreparation: Bool
+    private var dashMode: DASHMode
+    // AVAssetResourceLoader holds its delegate weakly. Keep it and the exact
+    // validated indexes alive until the item is retired or handed to loopback.
+    private var directSession: (loader: DirectHLSAsset, prepared: LocalHLSProxyServer.PreparedPlayback)?
+    var usesProxy: Bool { needsDASHPreparation && dashMode == .proxyOnly }
 
     // MARK: observers / timer
 
     private var pollTimer: Timer?
     private var observers: Set<NSKeyValueObservation> = []
+    private var rateObserver: NSObjectProtocol?
     private var statusObserver: NSObjectProtocol?
     private var errorObserver: NSObjectProtocol?
     private var errorLogObserver: NSObjectProtocol?
@@ -387,7 +393,7 @@ final class PlayerController: ObservableObject {
     /// item — the standard observers above follow the same
     /// pattern. The actual surfacing of `playbackStalled` as a
     /// player error happens via `publishPlaybackError(...,
-    /// allowAutomaticRecovery:)` inside the closure.
+    /// source:)` inside the closure.
     private var playbackStalledObserver: NSObjectProtocol?
     /// Prolonged-stall watchdog — see `init()` for the
     /// rationale.  Held so `tearDown()` can cancel it before
@@ -401,6 +407,7 @@ final class PlayerController: ObservableObject {
     /// detecting a runtime failure and applying a staged recovery
     /// action.
     private var recoveryTask: Task<Void, Never>?
+    var isRecovering: Bool { recoveryTask != nil }
     private var recoverySequence: UInt64 = 0
     private var recoveryAttempts: [String: Int] = [:]
     private static let recoveryDelaysNs: [UInt64] = [
@@ -430,7 +437,7 @@ final class PlayerController: ObservableObject {
     private static let automaticallyWaitsToMinimizeStalling: Bool = false
     /// **Build 182**: the orchestration task that drives
     /// `LocalHLSProxyServer.serve(playback:) async throws ->
-    /// URL` → endpoint self-test → `replaceCurrentItem` →
+    /// URL` → `replaceCurrentItem` →
     /// `playbackState = .ready`.  Held so `retryPlayback()`
     /// and video-switch can cancel an in-flight load before
     /// the next one starts (otherwise an old loadTask
@@ -525,10 +532,13 @@ final class PlayerController: ObservableObject {
     /// then handed to `MPMediaItemArtwork` on every Now Playing
     /// refresh so we don't re-wrap a `UIImage` twice a second.
     private var nowPlayingArtwork: MPMediaItemArtwork?
+    private var artworkTask: Task<Void, Never>?
+    private var remoteCommandTargets: [AnyCancellable] = []
 
     // MARK: lifecycle
 
-    init(playback: BiliPlayback, video: BiliVideo? = nil, proxyServer: LocalHLSProxyServer = .shared) {
+    init(playback: BiliPlayback, video: BiliVideo? = nil,
+         proxyServer: LocalHLSProxyServer = .shared, dashMode: DASHMode = .automatic) {
         self.proxyServer = proxyServer
         diagLog(.playback, "Initialising AVPlayerController", details: [
             "isDASH": playback.isDASH,
@@ -571,7 +581,7 @@ final class PlayerController: ObservableObject {
         let playback = CDNManager.shared.rewrite(playback, pinHost: pinHost)
         let referer = playback.referer.absoluteString
         var asset: AVAsset
-        let usesProxy: Bool
+        let needsDASHPreparation: Bool
         var initialPlayerError: PlayerPlaybackError?
 
         // Fast path: a downloaded video with the merged
@@ -657,7 +667,7 @@ final class PlayerController: ObservableObject {
                 }
             }
             asset = composition
-            usesProxy = false
+            needsDASHPreparation = false
             diagLog(.playback,
                     "AVPlayerController bound to merged local mp4",
                     details: [
@@ -668,18 +678,9 @@ final class PlayerController: ObservableObject {
                             CMTimeGetSeconds(insertDuration)
                     ])
         } else if playback.dash != nil {
-            // VOD DASH path: stand up the local HLS proxy
-            // and point AVPlayer at the synthesised master
-            // playlist.  **Build 182**: replaces the old
-            // fire-and-forget `serve` + `waitForReady` +
-            // `AVURLAsset` path with the async `loadPlayback`
-            // orchestration below.  `init` only sets a
-            // placeholder `AVMutableComposition` and lets
-            // `loadPlayback` swap in the real `AVPlayerItem`
-            // once the proxy's manifest is ready (and only
-            // after a local 200 endpoint self-test).
+            // Defer the first item until we have a validated DASH index.
             asset = AVMutableComposition()
-            usesProxy = true
+            needsDASHPreparation = true
         } else if let fallback = playback.fallbackURL {
             // Direct URL path: live HLS or legacy MP4.  AVPlayer
             // can consume either directly, but B站's CDN still
@@ -699,7 +700,7 @@ final class PlayerController: ObservableObject {
                     ]
                 ]
             )
-            usesProxy = false
+            needsDASHPreparation = false
             diagLog(.playback,
                     "AVPlayerController using direct asset",
                     details: ["url": fallback.absoluteString])
@@ -726,11 +727,14 @@ final class PlayerController: ObservableObject {
             // overlay will surface the error and the user
             // can tap "重新播放" without a process crash.
             asset = AVURLAsset(url: URL(string: "about:blank")!)
-            usesProxy = false
+            needsDASHPreparation = false
         }
 
         self.asset = asset
-        self.usesProxy = usesProxy
+        self.needsDASHPreparation = needsDASHPreparation
+        // Automatic BTR leaves the native direct path in front. A manual
+        // multi-connection request needs the Range scheduler from the start.
+        self.dashMode = playback.localContext != nil || proxyServer.prefersManualBTR ? .proxyOnly : dashMode
         self.originalPlayback = playback
         self.playerError = initialPlayerError
 
@@ -756,7 +760,7 @@ final class PlayerController: ObservableObject {
         // An empty composition has a zero-duration timeline. Never bind it
         // to AVKit: pressing Play during preparation can otherwise emit an
         // end notification before the real stream exists.
-        self.player = usesProxy ? AVPlayer() : AVPlayer(playerItem: item)
+        self.player = needsDASHPreparation ? AVPlayer() : AVPlayer(playerItem: item)
         // **B1**: explicit `automaticallyWaitsToMinimizeStalling`
         // on the player instance. Default is already true
         // on iOS 10+ for HLS, but setting it explicitly
@@ -770,65 +774,29 @@ final class PlayerController: ObservableObject {
         // top of `init()`.  Re-activating on every controller
         // is unnecessary; the first one primes the HAL.
 
-        // KVO on the player.  `currentTime` is a method (not a
-        // KVO-observable property) so we use a periodic time
-        // observer instead, fired every 0.5s on the main queue.
-        // The closure receives the current `CMTime` directly
-        // and updates `self.currentTime` on the main actor.
+        // AVPlayer supplies the clock on the main queue. Keep precise samples
+        // for resume and sponsor skipping, but render only on second changes.
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
             queue: .main
-        ) { [weak self] cm in
-            let seconds = CMTimeGetSeconds(cm)
-            if seconds.isFinite, seconds >= 0 {
-                // The `.main` queue means we're on the main actor;
-                // Task { @MainActor in } bridges from whatever queue
-                // check without the Task allocation overhead of the
-                // KVO observers.
-                Task { @MainActor in
-                    guard let self else { return }
-                    // PR-5 (M5): throttle `currentTime`
-                    // publication to the integer-second boundary.
-                    // The 2 Hz observer drove every observing view
-                    // (MusicProgressBar, LyricScrollView,
-                    // MusicPlayerView, PlayerView, mini-player) to
-                    // repaint twice per second indefinitely.  At
-                    // 1 Hz the slider / progress bar still moves
-                    // smoothly (one pixel per refresh on Retina),
-                    // downstream observers update less, and
-                    // PlayProgressStore still gets enough samples
-                    // to persist the right resume time.
-                    let wholeSecond = Int(seconds)
-                    let previousWholeSecond = Int(self.currentTime)
-                    if wholeSecond != previousWholeSecond {
-                        self.currentTime = seconds
-                    }
-                    // Persist to disk so the user can resume after
-                    // a kill / crash / `Caches` purge.  The store
-                    // coalesces internally (won't rewrite the JSON
-                    // more than once every 5 s, or when the
-                    // playhead barely moves), so this 2 Hz loop
-                    // does not churn disk I/O.
-                    let duration = CMTimeGetSeconds(self.player.currentItem?.duration ?? .zero)
-                    PlayProgressStore.shared.update(
-                        bvid: self.nowPlayingBvid ?? "",
-                        currentTime: seconds,
-                        duration: duration
-                    )
-                    // Keep the lock-screen playhead in sync.  Two
-                    // updates per second is cheap (the dict has no
-                    // new keys after the first write) and gives
-                    // Control Center a moving scrubber.
+        ) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, self.timeObserver != nil else { return }
+                let seconds = time.seconds
+                guard seconds.isFinite, seconds >= 0 else { return }
+                let paused = self.player.timeControlStatus == .paused
+                if self.publishPosition(seconds, exact: paused) {
                     self.updateNowPlaying()
-                    // PR-A Group 1: SponsorBlock check no longer
-                    // takes an AVPlayer and seeks from inside.
-                    // The check now returns the seek target (or
-                    // nil); the controller routes the seek through
-                    // `performSeek(_:)` so it participates in the
-                    // generation guard + tolerance + log pipeline.
-                    if let sponsorTarget = SponsorBlockManager.shared.checkCurrentTime(seconds) {
-                        self.seekToSponsorSegmentEnd(sponsorTarget)
-                    }
+                }
+                if let bvid = self.nowPlayingBvid, !bvid.isEmpty {
+                    PlayProgressStore.shared.update(
+                        bvid: bvid,
+                        currentTime: seconds,
+                        duration: self.player.currentItem?.duration.seconds ?? 0
+                    )
+                }
+                if let target = SponsorBlockManager.shared.checkCurrentTime(seconds) {
+                    self.seekToSponsorSegmentEnd(target)
                 }
             }
         }
@@ -838,7 +806,7 @@ final class PlayerController: ObservableObject {
         // item) and `loadPlayback` (real item) use the same
         // observer wiring with the `[weak self, weak item] +
         // currentItem === item` guard (item #10).
-        if !usesProxy { installObservers(on: item) }
+        if !needsDASHPreparation { installObservers(on: item) }
 
         // **Build 182**: NotificationCenter observers are
         // installed via `installNotificationObservers(on:)`
@@ -846,7 +814,7 @@ final class PlayerController: ObservableObject {
         // (real item) re-attach them on the new item with
         // the same `[weak self]` + `currentItem === item`
         // guard pattern (item #10).
-        if !usesProxy { installNotificationObservers(on: item) }
+        if !needsDASHPreparation { installNotificationObservers(on: item) }
 
         // Periodically poll: AVPlayer does not push a
         // "rate changed" event for the `rate=0 → rate=1`
@@ -855,48 +823,7 @@ final class PlayerController: ObservableObject {
         // a 2Hz timer.
         startPolling()
 
-        // Prolonged-stall watchdog. AVPlayer reports buffer
-        // state via `isPlaybackBufferEmpty` (line 312-321) but
-        // a brief hiccup is normal — only surface an error if
-        // the buffer has been empty for ≥ 10 s.  The task is
-        // cancelled in `tearDown()` so a player that's been
-        // paused and discarded doesn't fire a phantom error.
-        //
-        // **PR-A Group 1**: gated on `!isSeeking` so a seek
-        // in flight doesn't race the watchdog.  Without this
-        // guard, scrubbing past the buffered range would let
-        // the 10 s timer fire while AVPlayer was still
-        // settling on the new keyframe, surfacing a phantom
-        // `prolongedStall` error.  Seek completion re-arms
-        // the watchdog via `armStallWatchdog()` if AVPlayer
-        // is still buffering after the seek lands.
-        stallTimerTask = Task { @MainActor [weak self] in
-            let startedAt = Date()
-            try? await Task.sleep(for: .seconds(10))
-            guard !Task.isCancelled, let self else { return }
-            if self.isBuffering && !self.isSeeking && self.playerError == nil {
-                self.publishPlaybackError(
-                    .prolongedStall,
-                    source: "initialStallWatchdog"
-                )
-                diagLog(.playback, "PlayerController stall watchdog fired",
-                        details: [
-                            "isSeeking": self.isSeeking,
-                            "isBuffering": self.isBuffering,
-                            "seekGeneration": self.seekGeneration,
-                            "stalledFor": Date().timeIntervalSince(startedAt)
-                        ])
-            }
-        }
-
-        // **Build 182**: for the proxy path, do NOT call
-        // `startPlaybackSession(item:)` here — the proxy
-        // item doesn't exist yet (it will be constructed
-        // inside `loadPlayback(_:)` once the proxy's
-        // manifest is ready).  Instead, kick off the
-        // loadTask; it will call `startPlaybackSession`
-        // after binding the real item.
-        if !usesProxy {
+        if !needsDASHPreparation {
             if let initialPlayerError {
                 isPlaying = false
                 playbackState = .failed(initialPlayerError)
@@ -905,12 +832,6 @@ final class PlayerController: ObservableObject {
                 startPlaybackSession(item: item)
             }
         } else {
-            // **Build 182 orchestration.**  Start the
-            // async loadTask.  `init` returns immediately;
-            // the task will await `serve(playback:) async`,
-            // run the endpoint self-test, swap in a fresh
-            // `AVPlayerItem`, and call
-            // `startPlaybackSession(item:)` itself.
             loadPlayback(playback)
         }
 
@@ -929,101 +850,23 @@ final class PlayerController: ObservableObject {
         // title are visible immediately.  Subsequent refreshes
         // piggy-back on the periodic time observer.
         updateNowPlaying()
-        // Best-effort cover image fetch.  The coverURL is from
-        // B站 and we already pay the round-trip elsewhere via
-        // `CoverImagePipeline`, but that pipeline is `private`
-        // to `SharedViews.swift`; for the one-off Now Playing
-        // artwork a direct `URLSession` round-trip is cheaper
-        // than lifting the cache to internal visibility.
-        // Failures are silent — the lock-screen just shows a
-        // generic placeholder.
+        // Use the same size and cache as a feed card. Leaving the player
+        // releases only this waiter if a visible card still needs the cover.
         if let coverURL = nowPlayingCoverURL {
-            Task { [weak self] in
-                guard let image = await Self.downloadCover(url: coverURL) else {
-                    return
-                }
-                // Build the `MPMediaItemArtwork` *outside* the
-                // MainActor isolation domain.  Constructing it
-                // inside `MainActor.run` makes the Swift 6
-                // compiler infer the requestHandler closure as
-                // `@MainActor`; the system later invokes that
-                // closure asynchronously on its own dispatch
-                // lane (`MPNowPlayingInfoCenter`'s `*/accessQueue`)
-                // to render the Lock Screen / Control Center
-                // artwork, and a `@MainActor` closure invoked
-                // off-main trips `dispatch_assert_queue_fail` →
-                // BRK trap (SIGTRAP).  See build 225
-                // `Paladala-2026-07-10-111410.ips` for the
-                // matching crash trace.
-                //
-                // Build 226 (b88183a) put the factory on
-                // `PlayerController` as a `static func` and
-                // assumed that would escape the @MainActor
-                // inference.  It did not: `static` members on a
-                // `@MainActor` class inherit the actor's
-                // isolation, and the requestHandler closure
-                // literal was still inferred as `@MainActor`,
-                // tripping the same BRK trap on the same
-                // `*/accessQueue` — see build 226
-                // `Paladala-2026-07-10-113506.ips`, faultingThread
-                // 17, frames `dispatch_assert_queue_fail` →
-                // `swift_task_isCurrentExecutorWithFlagsImpl` →
-                // `closure #1 in static
-                // PlayerController.makeNowPlayingArtwork(for:)`.
-                // Build 227 moves the factory to a top-level
-                // `enum` with no actor isolation at all so the
-                // closure literal cannot inherit one.
-                let artwork = NowPlayingArtworkFactory.make(for: image)
-                await MainActor.run { [weak self] in
-                    self?.nowPlayingArtwork = artwork
-                    self?.updateNowPlaying()
+            artworkTask = Task { [weak self] in
+                do {
+                    let image = try await CoverImagePipeline.shared.image(
+                        for: .init(url: coverURL, maximumPixelSize: 720)
+                    )
+                    guard let self, !Task.isCancelled else { return }
+                    self.nowPlayingArtwork = NowPlayingArtworkFactory.make(for: image)
+                    self.updateNowPlaying()
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    diagLog(.playback, "cover download failed",
+                            details: ["error": error.localizedDescription])
                 }
             }
-        }
-    }
-
-    /// One-shot cover download for Now Playing artwork.  Hits
-    /// `URLSession.shared` with a B站-compatible `Referer` and
-    /// `User-Agent` so the CDN serves the image (B站 gates
-    /// `*.hdslb.com` on the Referer for hotlink protection).
-    /// Returns `nil` on any failure; the caller treats that as
-    /// "no artwork".
-    private static func downloadCover(url: URL) async -> UIImage? {
-        var request = URLRequest(url: url)
-        request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
-        request.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
-            forHTTPHeaderField: "User-Agent"
-        )
-        // PR-B B1: previously `try?` swallowed both the
-        // network failure and the decode failure into a
-        // single `nil` return with no diagnostic.  Now each
-        // path emits a distinct diagLog so the operator can
-        // tell whether the failure was network (cover fetch
-        // rejected by the CDN) or decode (CDN served a
-        // non-image response or a corrupt payload).
-        do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            guard let image = UIImage(data: data) else {
-                diagLog(.playback,
-                        "cover download failed",
-                        details: [
-                            "url": url.absoluteString,
-                            "reason": "decode",
-                            "bytes": data.count
-                        ])
-                return nil
-            }
-            return image
-        } catch {
-            diagLog(.playback,
-                    "cover download failed",
-                    details: [
-                        "url": url.absoluteString,
-                        "reason": "fetch",
-                        "error": error.localizedDescription
-                    ])
-            return nil
         }
     }
 
@@ -1049,149 +892,103 @@ final class PlayerController: ObservableObject {
             SponsorBlockManager.shared.reset(for: sbBvid)
             SponsorBlockManager.shared.loadSegments(for: sbBvid)
         }
-        if wantsToPlay {
+        // A seek made during a reload supersedes the old snapshot.
+        let target = pendingUserSeek ?? retryRestoreTime
+        pendingUserSeek = nil
+        retryRestoreTime = nil
+        if let target {
+            if item.status == .readyToPlay {
+                performSeek(target, fromRestore: true)
+            } else {
+                pendingUserSeek = target
+            }
+        } else if wantsToPlay {
             resumeAtSelectedRate()
         }
-        // Replay any user seek (`seek(to:)` / `seek(by:)`) that
-        // arrived before the real item was bound.  Higher
-        // priority than `retryRestoreTime` because the user's
-        // intent is freshest.
-        if let pending = pendingUserSeek {
-            pendingUserSeek = nil
-            diagLog(.playback, "pending_user_seek_replay", details: [
-                "restoreTo": pending
-            ])
-            performSeek(pending, fromRestore: true)
-        }
-        // **PR-A Group 4 (item 9, D4)**: if a retry on the proxy
-        // path captured the previous playhead, restore it now
-        // (after `play()` so AVPlayer's seek target is honoured).
-        // Goes through the Group-1 instrumented performSeek so it
-        // participates in seekGeneration + tolerance + logging.
-        if let restore = retryRestoreTime {
-            retryRestoreTime = nil
-            diagLog(.playback, "retry_restore", details: [
-                "restoreTo": restore
-            ])
-            // PR-B D5: `fromRestore: true` skips the
-            // upper-bound clamp in performSeek because
-            // `self.duration` is still 0 here (the periodic
-            // observer hasn't published the real duration
-            // yet).  AVPlayer clamps internally.
-            performSeek(restore, fromRestore: true)
-        }
+        // Manifest preparation has its own deadline. Give each newly
+        // installed item a full budget to reach readyToPlay.
+        armStallWatchdog()
     }
 
-    /// **Build 182 orchestration entry point.**  Drives the
-    /// full VOD-DASH proxy load sequence:
-    ///
-    /// 1. `LocalHLSProxyServer.shared.serve(playback:) async`
-    ///    waits for both listener bind AND SIDX manifest
-    ///    publish.
-    /// 2. Local 200 endpoint self-test on `/playlist.m3u8`,
-    ///    `/video.m3u8`, `/audio.m3u8` so a 503 from the
-    ///    playlist handler can never reach AVPlayer.
-    /// 3. `AVPlayerItem(url:)` + `replaceCurrentItem(with:)`.
-    /// 4. Re-install KVO observers on the new item with the
-    ///    `[weak self, weak item]` + `currentItem === item`
-    ///    guard (item #10 — old item's KVO can't poison the
-    ///    new state).
-    /// 5. `startPlaybackSession(item:)` for seek +
-    ///    SponsorBlock + play.
-    /// 6. `playbackState = .ready`.
-    ///
-    /// Cancellation: `loadTask?.cancel()` from `retryPlayback()`
-    /// or a future video-switch cancels mid-flight; the
-    /// `Task.checkCancellation()` calls in the chain throw
-    /// `CancellationError`, which is mapped to
-    /// `.playbackState = .idle` (preserving the previous
-    /// observable state if the task finished already).
-    func loadPlayback(_ playback: BiliPlayback) {
-        // PR-B B8: log before the cancel so the operator
-        // can tell whether a slow old loadTask was
-        // superseded (`hadTask=true`) or whether no prior
-        // load was running (`hadTask=false`).  Without
-        // this distinction, a slow-then-fast load pair is
-        // indistinguishable from a single cold load in
-        // the diagnostic dump.
+    private func loadPlayback(
+        _ playback: BiliPlayback,
+        reusing prepared: LocalHLSProxyServer.PreparedPlayback? = nil
+    ) {
         let hadTask = loadTask != nil
         if hadTask {
             diagLog(.playback, "loadTask.cancel",
                     details: ["hadTask": true])
         }
         loadTask?.cancel()
+        stallTimerTask?.cancel()
+        if directSession != nil {
+            // No stale KVO event, seek completion or delayed stall from the
+            // retired item may supersede the fallback, even during preparation.
+            detachCurrentItemObservers()
+            seekGeneration &+= 1
+            activeSeekTarget = nil
+            isSeeking = false
+            player.replaceCurrentItem(with: nil)
+            directSession = nil
+        }
         playbackState = .preparing
         isBuffering = true
         playerError = nil
         loadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.runLoadPlayback(playback)
+            guard let self, !Task.isCancelled else { return }
+            await self.runLoadPlayback(playback, reusing: prepared)
+            if !Task.isCancelled { self.loadTask = nil }
         }
     }
 
-    /// Internal async body of `loadPlayback(_:)`.  Split
-    /// out so the public method reads cleanly.
-    private func runLoadPlayback(_ playback: BiliPlayback) async {
+    private func runLoadPlayback(
+        _ playback: BiliPlayback, reusing prepared: LocalHLSProxyServer.PreparedPlayback?
+    ) async {
+        let started = ContinuousClock.now
+        var indexes = prepared
         do {
-            let url = try await proxyServer.serve(
-                playback: playback,
-                bvid: nowPlayingBvid,
-                cid: nowPlayingCid
-            )
-            try Task.checkCancellation()
-            diagLog(.playback,
-                    "AVPlayerController manifest ready, self-testing endpoints",
-                    details: ["url": url.absoluteString])
-            try await validateLocalEndpoints(url: url)
-            try Task.checkCancellation()
-
-            let item = AVPlayerItem(url: url)
-            // **B1**: apply the forward-buffer policy on the
-            // proxy-path item before it gets handed to
-            // `replaceCurrentItemForPlayback`. The helper
-            // below also re-applies it (belt-and-braces for
-            // any future callsite that forgets to set it
-            // explicitly).
-            item.preferredForwardBufferDuration =
-                Self.preferredForwardBufferSeconds
-            replaceCurrentItemForPlayback(item)
-            startPlaybackSession(item: item)
-
-            playbackState = .ready
-            diagLog(.playback,
-                    "AVPlayerController bound to local HLS proxy",
-                    details: [
-                        "url": url.absoluteString,
-                        "manifestReady": true
-                    ])
-        } catch is CancellationError {
-            // PR-B D6: clear the pending restore snapshot
-            // even on the cancellation path.  Without this,
-            // a load cancelled between `retryPlayback()`
-            // and `startPlaybackSession(item:)` would leave
-            // `retryRestoreTime` set; a future successful
-            // `loadPlayback(_:)` (e.g. from a video switch)
-            // would then seek the user back to the old
-            // playhead.  `tearDown()` already clears it, but
-            // teardown isn't reached when the load is just
-            // cancelled and the controller is reused.
-            retryRestoreTime = nil
-            if playbackState == .preparing {
-                playbackState = .idle
+            if dashMode == .automatic, playback.dash != nil, playback.localContext == nil {
+                do {
+                    let validated = try await proxyServer.prepareDirectPlayback(playback)
+                    try Task.checkCancellation()
+                    indexes = validated
+                    let direct = try await DirectHLSAsset.build(playback: playback, prepared: validated)
+                    try Task.checkCancellation()
+                    directSession = (direct, validated)
+                    bindDASHItem(AVPlayerItem(asset: direct.asset), started: started)
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    // A CDN that rejects the combined range can still support
+                    // the proxy's original size probe + exact range requests.
+                    dashMode = .proxyOnly
+                    diagLog(.playback, "Direct DASH preparation fell back to proxy",
+                            details: ["type": String(describing: type(of: error))])
+                }
             }
-            diagLog(.playback, "AVPlayerController loadPlayback cancelled",
-                    details: ["state": "\(playbackState)"])
+            try Task.checkCancellation()
+            let url: URL
+            if let indexes {
+                url = try await proxyServer.servePrepared(
+                    indexes, playback: playback, bvid: nowPlayingBvid, cid: nowPlayingCid
+                )
+            } else {
+                url = try await proxyServer.serve(
+                    playback: playback, bvid: nowPlayingBvid, cid: nowPlayingCid
+                )
+            }
+            try Task.checkCancellation()
+            bindDASHItem(AVPlayerItem(url: url), started: started)
         } catch {
-            // PR-B D6: same rationale as the cancellation
-            // path above — a failed load shouldn't leak the
-            // restore snapshot to a future playback session.
-            retryRestoreTime = nil
+            // A cancelled, superseded task owns none of the new load's
+            // state. Leave its restore position and observers untouched.
+            guard !Task.isCancelled else { return }
             let pbError: PlayerPlaybackError
             if let proxy = error as? PlayerPlaybackError {
                 pbError = proxy
             } else if error is LocalHLSProxyServer.PlaybackPreparationError {
                 pbError = .playbackSourceUnavailable(
-                    detail: "All available audio/video sources failed to prepare. Please retry."
+                    detail: "影片串流暫時無法載入，請檢查網路後重試。"
                 )
             } else {
                 pbError = .itemFailed(detail: "\(error)")
@@ -1203,7 +1000,22 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    private func bindDASHItem(_ item: AVPlayerItem, started: ContinuousClock.Instant) {
+        replaceCurrentItemForPlayback(item)
+        startPlaybackSession(item: item)
+        playbackState = .ready
+        let elapsed = started.duration(to: .now).components
+        diagLog(.playback, "DASH item bound", details: [
+            "transport": usesProxy ? "proxy" : "direct",
+            "preparationMs": elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        ])
+    }
+
     private func detachCurrentItemObservers() {
+        if let token = rateObserver {
+            NotificationCenter.default.removeObserver(token)
+            rateObserver = nil
+        }
         observers.forEach { $0.invalidate() }
         observers.removeAll()
         if let token = statusObserver {
@@ -1310,7 +1122,7 @@ final class PlayerController: ObservableObject {
             //   sessionRestart), so the user sees at most
             //   200 + 800 + 2500 = 3.5 s of cascading
             //   recovery before the manual "重试" surface.
-            if attempt == 0 { return .seekRefresh }
+            if attempt == 0, player.currentItem?.status == .readyToPlay { return .seekRefresh }
             if attempt < 3 { return .sessionRestart }
             return nil
         case .itemFailed, .stoppedMidStream:
@@ -1323,7 +1135,9 @@ final class PlayerController: ObservableObject {
             }
             return attempt < 3 ? .sessionRestart : nil
         case .playbackSourceUnavailable:
-            return nil
+            // A DASH source exists even when its first metadata request
+            // timed out. Retry it once before offering manual recovery.
+            return usesProxy && attempt == 0 ? .sessionRestart : nil
         }
     }
 
@@ -1353,7 +1167,7 @@ final class PlayerController: ObservableObject {
         recoveryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled, let self else { return }
-            guard self.recoverySequence == sequence else { return }
+            guard self.recoverySequence == sequence, self.playerError == error else { return }
             self.recoveryTask = nil
             self.runRecoveryStage(stage, error: error, trigger: "automatic")
         }
@@ -1362,8 +1176,7 @@ final class PlayerController: ObservableObject {
 
     private func publishPlaybackError(
         _ error: PlayerPlaybackError,
-        source: String,
-        allowAutomaticRecovery: Bool = true
+        source: String
     ) {
         if playbackState == .preparing, source != "loadPlayback" {
             diagLog(.playback, "PlayerController.playerError ignored",
@@ -1374,6 +1187,20 @@ final class PlayerController: ObservableObject {
                     ])
             return
         }
+        guard timeObserver != nil, playerError != error else { return }
+        cancelScheduledRecovery()
+        if let session = directSession {
+            // Even a 403 can be recoverable here: AVFoundation may not have
+            // forwarded the Referer to a subrequest. Never retry direct on
+            // the same controller after switching to the proxy.
+            let position = continuationTime
+            retryRestoreTime = position > 0 ? position : nil
+            dashMode = .proxyOnly
+            diagLog(.playback, "Direct DASH item fell back to proxy",
+                    details: ["source": source, "reason": recoveryKey(for: error)])
+            loadPlayback(originalPlayback, reusing: session.prepared)
+            return
+        }
         playerError = error
         playbackState = .failed(error)
         diagLog(.playback, "PlayerController.playerError assigned",
@@ -1382,29 +1209,7 @@ final class PlayerController: ObservableObject {
                     "error": recoveryKey(for: error),
                     "title": error.title
                 ])
-        if allowAutomaticRecovery {
-            let staged = scheduleAutomaticRecovery(for: error, source: source)
-            if !staged, error.recoveryAction != .signInAgain {
-                // The staged cascade is exhausted — keep retrying
-                // quietly in the background instead of leaving a
-                // dead-end error panel for the user to dismiss.
-                // Each failure republishes through this same path,
-                // so the loop sustains itself at ~8s intervals
-                // until playback recovers or the user leaves.
-                recoverySequence &+= 1
-                let sequence = recoverySequence
-                recoveryTask?.cancel()
-                recoveryTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 8_000_000_000)
-                    guard !Task.isCancelled, let self else { return }
-                    guard self.recoverySequence == sequence else { return }
-                    self.recoveryTask = nil
-                    diagLog(.playback, "PlayerController persistent auto-retry",
-                            details: ["error": self.recoveryKey(for: error)])
-                    self.retryPlayback()
-                }
-            }
-        }
+        if wantsToPlay { scheduleAutomaticRecovery(for: error, source: source) }
     }
 
     private func runRecoveryStage(
@@ -1427,9 +1232,7 @@ final class PlayerController: ObservableObject {
             isBuffering = true
             let target = CMTimeGetSeconds(player.currentTime())
             performSeek(target.isFinite ? target : currentTime, fromRestore: true)
-            wantsToPlay = true
-            isPlaying = true
-            resumeAtSelectedRate()
+            if wantsToPlay { resumeAtSelectedRate() }
         case .sessionRestart:
             restartPlaybackSession(trigger: trigger, resetAttempts: false)
         }
@@ -1451,15 +1254,11 @@ final class PlayerController: ObservableObject {
         diagLog(.playback, "PlayerController restartPlaybackSession",
                 details: ["trigger": trigger, "usesProxy": usesProxy])
 
-        if usesProxy {
-            let snapshot = CMTimeGetSeconds(player.currentTime())
-            retryRestoreTime = (snapshot.isFinite && snapshot > 0) ? snapshot : nil
-            diagLog(.playback, "retry_begin", details: [
-                "path": "proxy", "restoreTo": retryRestoreTime ?? "nil"
-            ])
+        let snapshot = continuationTime
+        retryRestoreTime = snapshot > 0 && (needsDASHPreparation || duration > 0) ? snapshot : nil
+        if needsDASHPreparation {
             loadPlayback(originalPlayback)
         } else {
-            retryRestoreTime = nil
             playerError = nil
             isBuffering = false
             isPlaying = true
@@ -1479,13 +1278,29 @@ final class PlayerController: ObservableObject {
     /// old item's KVO from poisoning the new state (item
     /// #10).  Mirrors the original wiring 1:1 otherwise.
     private func installObservers(on item: AVPlayerItem) {
+        // Direct streams may have no DASH dimensions. AVKit reports the
+        // display size after applying orientation and pixel aspect ratio.
+        observers.insert(
+            item.observe(\.presentationSize, options: [.initial, .new]) { [weak self, weak item] _, _ in
+                Task { @MainActor in
+                    guard let self, let item, self.player.currentItem === item else { return }
+                    let size = item.presentationSize
+                    if size != self.presentationSize { self.presentationSize = size }
+                }
+            }
+        )
         observers.insert(
             item.observe(\.isPlaybackBufferEmpty, options: [.new, .initial]) {
                 [weak self, weak item] _, change in
                 Task { @MainActor in
                     guard let self, let item else { return }
                     guard self.player.currentItem === item else { return }
-                    self.isBuffering = change.newValue ?? false
+                    let empty = change.newValue ?? false
+                    guard self.playbackState == .ready else { return }
+                    if self.isBuffering != empty {
+                        self.isBuffering = empty
+                        if empty { self.armStallWatchdog() }
+                    }
                 }
             }
         )
@@ -1495,14 +1310,16 @@ final class PlayerController: ObservableObject {
                 Task { @MainActor in
                     guard let self, let item else { return }
                     guard self.player.currentItem === item else { return }
-                    if change.newValue == true {
-                        self.isBuffering = false
+                    if change.newValue == true, self.playbackState != .preparing,
+                       item.status == .readyToPlay {
+                        if self.isBuffering { self.isBuffering = false }
                         // With `automaticallyWaitsToMinimizeStalling
                         // = false` AVPlayer does NOT resume on its own
                         // after a buffer underrun — it sits paused at
                         // rate 0 forever. If the user never paused,
                         // restart now that data is likely to keep up.
-                        if self.wantsToPlay, self.player.rate == 0,
+                        if self.wantsToPlay, self.pendingUserSeek == nil, !self.isSeeking,
+                           self.player.rate == 0,
                            self.player.timeControlStatus != .paused {
                             diagLog(.playback, "buffer_recovered_auto_resume")
                             // `play()` would reset the rate to
@@ -1529,6 +1346,7 @@ final class PlayerController: ObservableObject {
                                     details: [
                                         "previousError": "\(self.playerError!)"
                                     ])
+                            self.cancelScheduledRecovery()
                             self.playerError = nil
                             if case .failed = self.playbackState {
                                 self.playbackState = .ready
@@ -1580,7 +1398,7 @@ final class PlayerController: ObservableObject {
                                     "statusCode": event.errorStatusCode,
                                     "domain": event.errorDomain,
                                     "comment": event.errorComment ?? "",
-                                    "uri": event.uri ?? "",
+                                    "host": Self.mediaHost(event.uri),
                                     "server": event.serverAddress ?? "",
                                     "session": event.playbackSessionID ?? ""
                                 ] as [String: Any]
@@ -1593,6 +1411,11 @@ final class PlayerController: ObservableObject {
                         ])
                     }
                     diagLog(.playback, "AVPlayerItem status changed", details: details)
+                    if currentStatus == .readyToPlay, let target = self.pendingUserSeek,
+                       self.playbackState == .ready {
+                        self.pendingUserSeek = nil
+                        self.performSeek(target, fromRestore: true)
+                    }
                     if currentStatus == .failed {
                         let detail = err.map { String(describing: $0) }
                         self.publishPlaybackError(
@@ -1629,6 +1452,12 @@ final class PlayerController: ObservableObject {
         // in the diagnostic dump.
     }
 
+    // Direct HLS error URIs can contain signed CDN query parameters.
+    private nonisolated static func mediaHost(_ uri: String?) -> String {
+        guard let uri else { return "" }
+        return URL(string: uri)?.host ?? ""
+    }
+
     /// **Build 182**: NotificationCenter observer wiring
     /// extracted from `init` so `loadPlayback(_:)` can
     /// re-attach them on the real item.  Each closure
@@ -1637,6 +1466,24 @@ final class PlayerController: ObservableObject {
     /// the old placeholder's notifications from poisoning
     /// the new state (item #10).
     private func installNotificationObservers(on item: AVPlayerItem) {
+        if directSession != nil {
+            // AVKit can pause or change speed without calling this controller.
+            // A decoder/network failure that stops playback isn't a user pause.
+            let reasonKey = AVPlayer.rateDidChangeReasonKey
+            rateObserver = NotificationCenter.default.addObserver(
+                forName: AVPlayer.rateDidChangeNotification, object: player, queue: .main
+            ) { [weak self, weak item] notification in
+                guard let raw = notification.userInfo?[reasonKey] as? String,
+                      raw == AVPlayer.RateDidChangeReason.setRateCalled.rawValue else { return }
+                MainActor.assumeIsolated {
+                    guard let self, let item, self.player.currentItem === item,
+                          item.status == .readyToPlay, self.playbackState == .ready else { return }
+                    let rate = self.player.rate
+                    self.wantsToPlay = rate > 0
+                    if rate > 0 { self.playbackRate = rate }
+                }
+            }
+        }
         statusObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item, queue: .main
@@ -1653,6 +1500,8 @@ final class PlayerController: ObservableObject {
                 self.isPlaying = false
                 self.isBuffering = false
                 let totalSeconds = item.duration.seconds
+                self.publishPosition(totalSeconds, exact: true)
+                self.updateNowPlaying()
                 Analytics.log("video_complete", [
                     "duration_seconds": totalSeconds
                 ])
@@ -1703,18 +1552,18 @@ final class PlayerController: ObservableObject {
             // operators reading the diagnostic dump can't tell
             // *what* went wrong without parsing the hex
             // address.  Pull the structured fields instead.
-            let summary = entries.prefix(3).map { e -> String in
+            let summary = entries.suffix(3).map { e -> String in
                 "domain=\(e.errorDomain) "
                     + "code=\(e.errorStatusCode) "
                     + "comment=\(e.errorComment ?? "") "
-                    + "uri=\(e.uri ?? "") "
+                    + "host=\(Self.mediaHost(e.uri)) "
                     + "server=\(e.serverAddress ?? "")"
             }.joined(separator: " | ")
             diagLog(.playback, "AVPlayerItem new error log entry", details: [
                 "count": entries.count,
                 "last3": summary
             ])
-            if let last = entries.first {
+            if let last = entries.last {
                 Analytics.recordError(
                     NSError(domain: "paladala.player", code: last.errorStatusCode, userInfo: [
                         NSLocalizedDescriptionKey: last.errorComment ?? "AVPlayer error log entry",
@@ -1741,42 +1590,8 @@ final class PlayerController: ObservableObject {
                 }
             }
         }
-        // **B1 / C1 / PR-X**: subscribe to
-        // `AVPlayerItem.playbackStalledNotification`.  Apple's
-        // docs describe it as "posted when the item is no
-        // longer able to play because of insufficient media
-        // data" — i.e. **"stalled right now"**, NOT "Apple
-        // gave up on recovery".  Every 1-2 s network hiccup
-        // fires it, even when the player recovers naturally
-        // on the very next segment.  Pre-PR-X the handler
-        // published `.prolongedStall` immediately and the
-        // overlay stuck around after recovery because
-        // `playerError` is sticky (no KVO path clears it on
-        // natural recovery — see the `isPlaybackLikelyToKeepUp`
-        // observer at installObservers).  The fix is a
-        // 5 s debounce:
-        //
-        //   1. Log `stall_apple_signal: playbackStalled` with
-        //      the surrounding state so operators can correlate.
-        //   2. Wait 5 s, then re-check `likelyToKeepUp`.  If
-        //      AVPlayer has recovered, emit
-        //      `stall_debounce_recovered` and return without
-        //      publishing any user-facing error — the brief
-        //      hiccup stays invisible to the user.
-        //   3. If we're still stalled (or seeking — let the
-        //      post-seek watchdog handle that case) after 5 s,
-        //      publish `.prolongedStall` with
-        //      `allowAutomaticRecovery: false`.  This is the
-        //      real "Apple's recovery actually gave up" case;
-        //      the 5 s threshold is shorter than the old
-        //      hand-rolled 10 s `isPlaybackBufferEmpty` watchdog
-        //      (PR-A Group 1) so the overlay surfaces earlier
-        //      when the stall is genuine, and the watchdog is
-        //      now redundant.
-        //
-        // The error is `.prolongedStall` deliberately so the
-        // existing user-facing title ("加载时间过长,可能是
-        // 网络问题") stays coherent with the prior path.
+        // Ignore transient stalls that recovered, a paused owner, and
+        // notifications queued for a previous item.
         playbackStalledObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.playbackStalledNotification,
             object: item, queue: .main
@@ -1795,16 +1610,13 @@ final class PlayerController: ObservableObject {
                             "isSeeking": self.isSeeking,
                             "isBuffering": self.isBuffering
                         ])
-                // Debounce — Apple's notification is "stalled
-                // right now", not "stalled permanently".  Wait
-                // 5 s and re-check before we publish a
-                // user-facing error.  Brief hiccups recover
-                // before the timer fires, so the overlay never
-                // appears for them.  Genuine stalls surface the
-                // overlay earlier than the old 10 s watchdog.
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                guard self.player.currentItem === item else { return }
+                // Let brief stalls recover. For a splittable direct stream the
+                // proxy can reuse the validated index and take over sooner.
+                let delay = self.directStallDelay ?? 5
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, self.timeObserver != nil, self.wantsToPlay,
+                      self.player.currentItem === item, self.playbackState == .ready,
+                      self.player.timeControlStatus != .playing else { return }
                 // Re-checked after the wait.  Three escape
                 // hatches before we publish a user-facing error:
                 //   (a) the item is no longer the current one
@@ -1816,7 +1628,7 @@ final class PlayerController: ObservableObject {
                     diagLog(.playback,
                             "stall_debounce_recovered",
                             details: [
-                                "afterSeconds": 5,
+                                "afterSeconds": delay,
                                 "bufferEmpty": item.isPlaybackBufferEmpty
                             ])
                     return
@@ -1824,95 +1636,13 @@ final class PlayerController: ObservableObject {
                 if self.isSeeking {
                     diagLog(.playback,
                             "stall_debounce_skipped_seeking",
-                            details: ["afterSeconds": 5])
+                            details: ["afterSeconds": delay])
                     return
                 }
                 self.publishPlaybackError(
                     .prolongedStall,
-                    source: "playbackStalled.debounced",
-                    allowAutomaticRecovery: false
+                    source: "playbackStalled.debounced"
                 )
-            }
-        }
-    }
-
-    /// **Build 182**: probe `/playlist.m3u8`, `/video.m3u8`,
-    /// `/audio.m3u8` against the local proxy and verify all
-    /// three return 200 within a 2-second budget.  Catches a
-    /// race between `publishAndStart` and the first AVPlayer
-    /// request — without this guard, AVPlayer could see a 503
-    /// from `respondMediaPlaylist` and permanently mark the
-    /// item as failed.
-    ///
-    /// Throws `PlayerPlaybackError.proxyFailed(code: -1)` on
-    /// any non-200 or transport failure; the caller
-    /// (`loadPlayback`) translates this to
-    /// `playbackState = .failed(...)`.
-    private func validateLocalEndpoints(url: URL) async throws {
-        // Build the probe URLs via `URLComponents` relative
-        // resolution instead of string concatenation.
-        //
-        // **Build 183 fix**: the previous code did
-        // `url.deletingLastPathComponent().absoluteString + path`,
-        // which produced `"http://127.0.0.1:52461/" +
-        // "/playlist.m3u8"` → `"http://127.0.0.1:52461//playlist.m3u8"`
-        // (double slash).  The route table only matches
-        // `"/playlist.m3u8"` so the request fell into the
-        // default branch and returned 404.  Resolving
-        // `path` against the base URL via URLComponents
-        // produces the correct single-slash form.
-        let paths = Self.proxyEndpointPaths(hasAudio: originalPlayback.dash?.audio != nil)
-        let deadline = Date().addingTimeInterval(2.0)
-        let session = URLSession.shared
-        guard var components = URLComponents(
-            url: url,
-            resolvingAgainstBaseURL: false
-        ) else {
-            throw PlayerPlaybackError.proxyFailed(code: -1)
-        }
-        for path in paths {
-            try Task.checkCancellation()
-            guard Date() < deadline else {
-                diagLog(.playback,
-                        "endpoint self-test timeout",
-                        details: ["path": path])
-                throw PlayerPlaybackError.proxyFailed(code: -1)
-            }
-            components.path = path
-            components.query = nil
-            guard let probe = components.url else { continue }
-            var req = URLRequest(url: probe, timeoutInterval: 1.5)
-            req.httpMethod = "GET"
-            do {
-                let (data, resp) = try await session.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                guard code == 200 else {
-                    let bodyText = String(
-                        data: data,
-                        encoding: .utf8
-                    ) ?? "<non-utf8 body \(data.count) bytes>"
-                    diagLog(.playback,
-                            "endpoint self-test non-200",
-                            details: [
-                                "path": path,
-                                "statusCode": code,
-                                "body": bodyText
-                            ])
-                    throw PlayerPlaybackError.proxyFailed(code: code)
-                }
-                diagLog(.playback,
-                        "endpoint self-test 200",
-                        details: ["path": path])
-            } catch let error as PlayerPlaybackError {
-                throw error
-            } catch {
-                diagLog(.playback,
-                        "endpoint self-test transport failed",
-                        details: [
-                            "path": path,
-                            "error": "\(error)"
-                        ])
-                throw PlayerPlaybackError.proxyFailed(code: -1)
             }
         }
     }
@@ -1933,10 +1663,6 @@ final class PlayerController: ObservableObject {
             && currentTime >= max(0, duration - 0.1)
     }
 
-    nonisolated static func proxyEndpointPaths(hasAudio: Bool) -> [String] {
-        ["/playlist.m3u8", "/video.m3u8"] + (hasAudio ? ["/audio.m3u8"] : [])
-    }
-
     func play() {
         wantsToPlay = true
         guard let item = player.currentItem else { return }
@@ -1946,8 +1672,9 @@ final class PlayerController: ObservableObject {
                 Task { @MainActor in
                     guard finished, let self, let item,
                           self.player.currentItem === item, self.wantsToPlay else { return }
-                    self.currentTime = 0
+                    self.publishPosition(0, exact: true)
                     self.resumeAtSelectedRate()
+                    self.updateNowPlaying()
                 }
             }
         } else {
@@ -1957,13 +1684,16 @@ final class PlayerController: ObservableObject {
 
     func pause() {
         wantsToPlay = false
+        cancelScheduledRecovery()
         player.pause()
     }
 
     /// Change the playback rate (e.g., 2.0 for 2x speed).
     func setRate(_ rate: Float) {
+        guard rate.isFinite && rate > 0 else { return }
         playbackRate = rate
-        player.rate = rate
+        wantsToPlay = true
+        if player.currentItem != nil { player.rate = rate }
         // Instrumentation for the rate-propagation investigation:
         // logs what the UI asked for and what AVPlayer actually
         // reports back — if the readback diverges, AVKit/HLS is
@@ -2062,24 +1792,8 @@ final class PlayerController: ObservableObject {
     /// apply.  Direct `player.seek(to:)` is no longer used by
     /// any caller — `performSeek` is the single entry point.
     func seek(by offset: Double) {
-        let now = CMTimeGetSeconds(player.currentTime())
-        guard now.isFinite else { return }
-        let target = max(0, now + offset)
-        if duration > 0 {
-            performSeek(min(duration, target))
-        } else {
-            // Duration not yet resolved (e.g. double-tap before
-            // the AVPlayerItem bound).  Persist and replay in
-            // `startPlaybackSession(item:)` once the real item
-            // is ready — otherwise the gesture is silently
-            // dropped and the user sees no scrub feedback.
-            pendingUserSeek = target
-            diagLog(.playback, "seek_deferred_until_item_ready", details: [
-                "kind": "by",
-                "offset": offset,
-                "target": target
-            ])
-        }
+        guard offset.isFinite else { return }
+        seek(to: continuationTime + offset)
     }
 
     /// Seek to an absolute timestamp in seconds.  Used by the
@@ -2100,8 +1814,8 @@ final class PlayerController: ObservableObject {
     func seek(to seconds: Double) {
         guard seconds.isFinite else { return }
         let target = max(0, seconds)
-        if duration > 0 {
-            performSeek(min(duration, target))
+        if playbackState != .preparing, let item = player.currentItem, item.status == .readyToPlay {
+            performSeek(target)
         } else {
             pendingUserSeek = target
             diagLog(.playback, "seek_deferred_until_item_ready", details: [
@@ -2147,33 +1861,16 @@ final class PlayerController: ObservableObject {
     /// post-seek buffering has its own 10 s budget separate
     /// from the pre-seek one.
     ///
-    /// `fromRestore` is `true` only for the seek-to-resume-time
-    /// path invoked from `startPlaybackSession(item:)` after a
-    /// proxy retry (PR-B D5).  When `true` we skip the upper
-    /// bound on the clamp because `self.duration` is published
-    /// by the periodic-time observer ~250 ms after item binding
-    /// and is still 0 here; AVPlayer's own `seek(to:)` will
-    /// clamp to the real duration internally.  Without this
-    /// guard the user is bounced to 0:00 every retry.
+    /// Never synchronously load remote AVAsset.duration during a seek.
+    /// AVPlayer can clamp a deferred restore when its timeline resolves.
     private func performSeek(_ target: Double, fromRestore: Bool = false) {
-        let liveDuration: Double = {
-            let d = duration
-            if d > 0 { return d }
-            // PR-B D5: AVPlayer publishes `duration` via the
-            // periodic-time observer ~250 ms after item binding,
-            // so `self.duration` is still 0 on the restore path.
-            // Read the AVAsset duration synchronously — it
-            // returns `.nan` when unknown rather than 0.
-            let assetDuration = player.currentItem?.asset.duration.seconds ?? .nan
-            return assetDuration.isFinite ? assetDuration : d
-        }()
-        let clamped = fromRestore
-            ? max(0, target)         // PR-B D5: AVPlayer clamps the
-                                     // upper bound internally.
-            : max(0, min(liveDuration, target))
+        guard target.isFinite else { return }
+        let limit = player.currentItem?.duration.seconds ?? .nan
+        let clamped = max(0, limit.isFinite && limit > 0 ? min(limit, target) : target)
         let time = CMTime(seconds: clamped, preferredTimescale: 600)
         seekGeneration &+= 1
         let generation = seekGeneration
+        activeSeekTarget = clamped
         isSeeking = true
         // PR-B D7: arm the prolonged-stall watchdog BEFORE the
         // seek lands so any buffering that starts immediately
@@ -2198,8 +1895,8 @@ final class PlayerController: ObservableObject {
         ])
         player.seek(
             to: time,
-            toleranceBefore: Self.seekTolerance,
-            toleranceAfter: Self.seekTolerance
+            toleranceBefore: fromRestore ? .zero : Self.seekTolerance,
+            toleranceAfter: fromRestore ? .zero : Self.seekTolerance
         ) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -2211,6 +1908,16 @@ final class PlayerController: ObservableObject {
                     return
                 }
                 self.isSeeking = false
+                self.activeSeekTarget = nil
+                // Restoring a replacement item can reset AVPlayer's rate to
+                // zero. Start at the restored timestamp with the current intent.
+                if fromRestore, finished, self.wantsToPlay, self.timeObserver != nil,
+                   self.playbackState == .ready, self.playerError == nil {
+                    self.resumeAtSelectedRate()
+                }
+                if finished, self.publishPosition(self.player.currentTime().seconds, exact: true) {
+                    self.updateNowPlaying()
+                }
                 diagLog(.playback, "seek_complete", details: [
                     "generation": generation,
                     "finished": finished,
@@ -2223,15 +1930,13 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    /// Re-arm the prolonged-stall watchdog with a fresh 10 s
-    /// timer.  Called from two sites:
-    ///
-    ///  1. The end of the buffering-detection branch in the
-    ///     `isPlaybackBufferEmpty` KVO observer (initial arm
-    ///     on entering `.buffering`).
-    ///  2. The end of `performSeek`'s completion handler, when
-    ///     the seek lands but AVPlayer is still buffering
-    ///     (e.g. the user scrubbed past the buffered range).
+    private var directStallDelay: Int? {
+        guard let session = directSession else { return nil }
+        return proxyServer.shouldAccelerateStall(session.prepared) ? 2 : 5
+    }
+
+    /// Re-arm the watchdog on item binding, buffering and post-seek stalls.
+    /// Direct playback can hand off sooner than the proxy's 10 s timeout.
     ///
     /// Cancels any in-flight watchdog first so we never have
     /// two timers racing.  The `!isSeeking` guard inside the
@@ -2242,9 +1947,12 @@ final class PlayerController: ObservableObject {
         stallTimerTask?.cancel()
         stallTimerTask = Task { @MainActor [weak self] in
             let startedAt = Date()
-            try? await Task.sleep(for: .seconds(10))
+            let seconds = self?.directStallDelay ?? 10
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled, let self else { return }
-            if self.isBuffering && !self.isSeeking && self.playerError == nil {
+            if self.playbackState == .ready, self.wantsToPlay,
+               self.player.currentItem?.status == .unknown ||
+               (self.isBuffering && !self.isSeeking && self.player.timeControlStatus != .playing) {
                 self.publishPlaybackError(
                     .prolongedStall,
                     source: "stallWatchdog"
@@ -2262,51 +1970,16 @@ final class PlayerController: ObservableObject {
 
     // MARK: recovery
 
-    /// Clear `playerError` and re-issue the playback request
-    /// the recovery button is bound to.  Two paths:
-    ///
-    ///  - **VOD DASH** (`usesProxy == true`): re-stand the
-    ///    local proxy with the original `BiliPlayback` via
-    ///    `loadPlayback(_:)`.  The previous loadTask is
-    ///    cancelled first so a slow old prep can't race a
-    ///    fast new one.  `playbackState` becomes `.preparing`
-    ///    immediately.
-    ///  - **Live / legacy MP4** (`usesProxy == false`):
-    ///    replace the current item with a fresh
-    ///    `AVPlayerItem(asset:)`.  We don't re-fetch the
-    ///    HLS manifest — Bilibili's CDN rotates the live
-    ///    manifest anyway, so the existing `asset` URLs are
-    ///    still valid; only the AVPlayer-level state needed
-    ///    a reset.
-    ///
-    /// Guard: never runs while `playbackState == .preparing`;
-    /// `.ready` and `.failed` are both retryable. Stall errors
-    /// get a lightweight seek refresh first; source and item
-    /// failures rebuild the session.
+    /// Retry at the current position, retaining any switch to loopback.
     func retryPlayback() {
-        guard playbackState != .preparing else {
+        guard timeObserver != nil, playbackState != .preparing else {
             diagLog(.playback, "PlayerController.retryPlayback ignored",
                     details: ["state": "\(playbackState)"])
             return
         }
-        if let currentError = playerError,
-           case .playbackSourceUnavailable = currentError {
-            diagLog(.playback, "PlayerController.retryPlayback ignored",
-                    details: [
-                        "state": "\(playbackState)",
-                        "reason": "no source"
-                    ])
-            return
-        }
-        if let currentError = playerError,
-           case .prolongedStall = currentError {
-            runRecoveryStage(
-                .seekRefresh,
-                error: .prolongedStall,
-                trigger: "manual"
-            )
-            return
-        }
+        guard needsDASHPreparation || originalPlayback.fallbackURL != nil ||
+              originalPlayback.localContext?.mergedVideo != nil else { return }
+        wantsToPlay = true
         restartPlaybackSession(trigger: "manual", resetAttempts: true)
     }
 
@@ -2314,6 +1987,9 @@ final class PlayerController: ObservableObject {
 
     func tearDown() {
         stopPolling()
+        artworkTask?.cancel()
+        artworkTask = nil
+        remoteCommandTargets.removeAll()
         // PR-B B9: log whether a stall watchdog was
         // actually running at teardown.  Distinguishes a
         // controller torn down during a real buffering
@@ -2342,40 +2018,15 @@ final class PlayerController: ObservableObject {
             player.removeTimeObserver(token)
         }
         timeObserver = nil
-        if let token = statusObserver {
-            NotificationCenter.default.removeObserver(token)
-        }
-        if let token = errorObserver {
-            NotificationCenter.default.removeObserver(token)
-        }
-        if let token = errorLogObserver {
-            NotificationCenter.default.removeObserver(token)
-        }
-        // **B1**: tear down the `AVPlayerItem.playbackStalledNotification`
-        // token registered in `installNotificationObservers(on:)`
-        // — mirrored against `detachCurrentItemObservers()` so
-        // a controller's end-of-life doesn't leak a notification
-        // subscription on the item that the AVPlayer still
-        // holds. The slot is cleared alongside the three
-        // existing observer slots below.
-        if let token = playbackStalledObserver {
-            NotificationCenter.default.removeObserver(token)
-        }
-        statusObserver = nil
-        errorObserver = nil
-        errorLogObserver = nil
-        playbackStalledObserver = nil
-        // Drop the inline-PiP lifecycle observers so a
-        // torn-down controller doesn't receive notifications
-        // that fire while a successor controller is being
-        // constructed (the singleton NotificationCenter
-        // doesn't know about per-controller lifetimes).
+        detachCurrentItemObservers()
         pipObservers.forEach {
             NotificationCenter.default.removeObserver($0)
         }
         pipObservers.removeAll()
-        observers.forEach { $0.invalidate() }
-        observers.removeAll()
+        if directSession != nil {
+            player.replaceCurrentItem(with: nil)
+            directSession = nil
+        }
         clearNowPlaying()
         diagLog(.playback, "AVPlayerController teardown complete")
     }
@@ -2392,33 +2043,41 @@ final class PlayerController: ObservableObject {
     private func setupRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
 
-        center.playCommand.addTarget { [weak self] _ in
+        // The system retains block-based targets even after their weak
+        // player goes away. Unregister only this session's handlers.
+        func register(_ command: MPRemoteCommand,
+                      handler: @escaping (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus) {
+            let target = command.addTarget(handler: handler)
+            remoteCommandTargets.append(AnyCancellable { command.removeTarget(target) })
+        }
+
+        register(center.playCommand) { [weak self] _ in
             self?.play()
             return .success
         }
-        center.pauseCommand.addTarget { [weak self] _ in
+        register(center.pauseCommand) { [weak self] _ in
             self?.pause()
             return .success
         }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        register(center.togglePlayPauseCommand) { [weak self] _ in
             self?.toggle()
             return .success
         }
 
         // ±10s to match the inline double-tap gesture.
         center.skipForwardCommand.preferredIntervals = [10]
-        center.skipForwardCommand.addTarget { [weak self] _ in
+        register(center.skipForwardCommand) { [weak self] _ in
             self?.seek(by: +10)
             return .success
         }
         center.skipBackwardCommand.preferredIntervals = [10]
-        center.skipBackwardCommand.addTarget { [weak self] _ in
+        register(center.skipBackwardCommand) { [weak self] _ in
             self?.seek(by: -10)
             return .success
         }
 
         // Lock-screen scrubber drag.
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        register(center.changePlaybackPositionCommand) { [weak self] event in
             guard let self,
                   let positionEvent = event as? MPChangePlaybackPositionCommandEvent
             else {
@@ -2441,6 +2100,7 @@ final class PlayerController: ObservableObject {
             let target = max(0, min(upperBound, positionEvent.positionTime))
             let time = CMTime(seconds: target, preferredTimescale: 600)
             self.player.seek(to: time)
+            self.publishPosition(target, exact: true)
             // Position changed — push the new value to Now Playing
             // immediately rather than waiting for the next 0.5s
             // tick, so the lock-screen thumb tracks the drag.
@@ -2457,12 +2117,13 @@ final class PlayerController: ObservableObject {
     /// observer) rather than calling `player.currentTime()`
     /// again, so the value matches what the UI is showing.
     private func updateNowPlaying() {
+        guard timeObserver != nil else { return }
         var info: [String: Any] = [:]
         info[MPMediaItemPropertyTitle] = nowPlayingTitle
         info[MPMediaItemPropertyArtist] = nowPlayingArtist
         info[MPMediaItemPropertyPlaybackDuration] = duration
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? playbackRate : 0
         info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
         if let artwork = nowPlayingArtwork {
             info[MPMediaItemPropertyArtwork] = artwork
@@ -2519,9 +2180,7 @@ final class PlayerController: ObservableObject {
     private func startPolling() {
         stopPolling()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refresh()
-            }
+            MainActor.assumeIsolated { self?.refresh() }
         }
     }
 
@@ -2530,17 +2189,25 @@ final class PlayerController: ObservableObject {
         pollTimer = nil
     }
 
+    /// Exact samples are needed for a paused scrub, a seek or an end
+    /// event, including changes within the same displayed second.
+    @discardableResult
+    func publishPosition(_ seconds: Double, exact: Bool = false) -> Bool {
+        guard seconds.isFinite, seconds >= 0, seconds != currentTime,
+              exact || seconds.rounded(.down) != currentTime.rounded(.down)
+        else { return false }
+        currentTime = seconds
+        return true
+    }
+
     private func refresh() {
-        // Current time — pulled from the AVPlayer's clock.
-        let ct = CMTimeGetSeconds(player.currentTime())
-        if ct.isFinite, ct >= 0 {
-            currentTime = ct
-        }
-        // Total duration — surfaced on the item once the master
-        // playlist has been parsed and the EXTINF sum is known.
-        let d = CMTimeGetSeconds(playerItem.duration)
-        if d.isFinite, d > 0 {
+        // The time observer owns the playhead. Poll only for transport
+        // changes and metadata that can arrive while the clock is paused.
+        let d = playerItem.duration.seconds
+        var needsNowPlayingUpdate = false
+        if d.isFinite, d > 0, d != duration {
             duration = d
+            needsNowPlayingUpdate = true
         }
         // `isPlaying` is driven by `timeControlStatus`; AVPlayer
         // can pause on its own when the buffer empties, and we
@@ -2556,14 +2223,20 @@ final class PlayerController: ObservableObject {
         let r = player.rate
         if r > 0, r != playbackRate {
             playbackRate = r
+            needsNowPlayingUpdate = true
         }
         let playing = (player.timeControlStatus == .playing)
         if playing != isPlaying {
             isPlaying = playing
+            if !playing {
+                publishPosition(player.currentTime().seconds, exact: true)
+            }
+            needsNowPlayingUpdate = true
             diagLog(.playback, "AVPlayer timeControlStatus changed",
                     details: ["isPlaying": playing])
         }
-        if playing && !isBuffering && playerError == nil {
+        if needsNowPlayingUpdate { updateNowPlaying() }
+        if playing && playerItem.status == .readyToPlay && !isBuffering && playerError == nil {
             resetRecoveryAttempts(reason: "playing")
         }
         // Network speed.  For the proxy path we have a real
@@ -2578,7 +2251,10 @@ final class PlayerController: ObservableObject {
             let bytes = usesProxy
                 ? proxyServer.byteCount : 0
             let delta = max(0, bytes - lastBytes)
-            networkSpeed = Double(delta) / dt
+            // The speed readout is only visible in the loading overlay.
+            let showingSpeed = isBuffering || playbackState == .preparing || playerError != nil
+            let speed = showingSpeed ? Double(delta) / dt : 0
+            if speed != networkSpeed { networkSpeed = speed }
             lastBytes = bytes
             lastBytesAt = now
         }
@@ -2624,15 +2300,8 @@ final class PlayerController: ObservableObject {
                 player.removeTimeObserver(token)
             }
             pollTimer?.invalidate()
-            if let token = statusObserver {
-                NotificationCenter.default.removeObserver(token)
-            }
-            if let token = errorObserver {
-                NotificationCenter.default.removeObserver(token)
-            }
-            if let token = errorLogObserver {
-                NotificationCenter.default.removeObserver(token)
-            }
+            artworkTask?.cancel()
+            detachCurrentItemObservers()
             recoveryTask?.cancel()
             loadTask?.cancel()
             pipObservers.forEach {

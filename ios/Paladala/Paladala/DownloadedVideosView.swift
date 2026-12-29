@@ -42,7 +42,7 @@ struct DownloadedVideosView: View {
                     if !recommendations.isEmpty {
                         Section {
                             ForEach(recommendations) { video in
-                                HStack(spacing: 10) {
+                                HStack(spacing: PaladalaTheme.Spacing.s) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(video.title)
                                             .font(.subheadline.weight(.medium))
@@ -52,24 +52,12 @@ struct DownloadedVideosView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer(minLength: 6)
-                                    let state = DownloadManager.shared.stateByBvid[video.bvid]
-                                    if case .downloading(let p) = state {
-                                        ProgressView(value: p)
-                                            .frame(width: 44)
-                                    } else if case .downloaded = state {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(.green)
-                                    } else {
-                                        Button {
-                                            Haptics.tap()
-                                            startSmartDownload(video)
-                                        } label: {
-                                            Image(systemName: startingBvids.contains(video.bvid)
-                                                  ? "arrow.down.circle.fill" : "arrow.down.circle")
-                                                .font(.title3)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(startingBvids.contains(video.bvid))
+                                    SmartDownloadButton(
+                                        videoID: video.id,
+                                        isStarting: startingBvids.contains(video.id)
+                                    ) {
+                                        Haptics.tap()
+                                        startSmartDownload(video)
                                     }
                                 }
                                 .padding(.vertical, 2)
@@ -99,8 +87,6 @@ struct DownloadedVideosView: View {
                             DownloadedVideoRow(record: record)
                         }
                         .buttonStyle(PaladalaPressBounceButtonStyle())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
                                 Haptics.tap()
@@ -111,11 +97,10 @@ struct DownloadedVideosView: View {
                         }
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .background(PaladalaTheme.canvas)
+                .paladalaListChrome()
             }
         }
+        .background(PaladalaTheme.pageBackground)
         .task { await loadRecommendations() }
         .navigationTitle("離線快取")
         .navigationBarTitleDisplayMode(.inline)
@@ -151,7 +136,7 @@ struct DownloadedVideosView: View {
     /// got "stuck at 75%") and offers the export-log action
     /// right next to the empty illustration.
     private var emptyState: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: PaladalaTheme.Spacing.section) {
             ContentUnavailableView(
                 "暫無下載影片",
                 systemImage: "arrow.down.circle",
@@ -160,26 +145,8 @@ struct DownloadedVideosView: View {
             if let shareURL {
                 ShareLink(item: shareURL) {
                     Label("匯出診斷日誌", systemImage: "square.and.arrow.up")
-                        .font(.footnote.weight(.semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(
-                                cornerRadius: PaladalaTheme.cardRadius,
-                                style: PaladalaTheme.cornerStyle
-                            )
-                            .fill(PaladalaTheme.biliPink)
-                        )
-                        .foregroundStyle(PaladalaTheme.ink)
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(
-                                    PaladalaTheme.ink,
-                                    lineWidth: PaladalaTheme.borderWidth
-                                )
-                        }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PaladalaGlassButtonStyle(materialDesign: .liquidGlass))
                 .accessibilityHint("下載卡住時把日誌發給開發者")
             } else {
                 Button {
@@ -187,30 +154,13 @@ struct DownloadedVideosView: View {
                     shareDiagnosticReport()
                 } label: {
                     Label("匯出診斷日誌", systemImage: "square.and.arrow.up")
-                        .font(.footnote.weight(.semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(
-                                cornerRadius: PaladalaTheme.cardRadius,
-                                style: PaladalaTheme.cornerStyle
-                            )
-                            .fill(PaladalaTheme.biliPink)
-                        )
-                        .foregroundStyle(PaladalaTheme.ink)
-                        .overlay {
-                            Rectangle()
-                                .strokeBorder(
-                                    PaladalaTheme.ink,
-                                    lineWidth: PaladalaTheme.borderWidth
-                                )
-                        }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PaladalaGlassButtonStyle(materialDesign: .liquidGlass))
                 .accessibilityHint("下載卡住時把日誌發給開發者")
             }
         }
-        .padding(.bottom, 24)
+        .padding(.bottom, PaladalaTheme.Spacing.xxl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     /// Build the diagnostic report (which now includes a
@@ -232,37 +182,61 @@ struct DownloadedVideosView: View {
     }
 }
 
-/// One row in `DownloadedVideosView`.  Mirrors the chrome
-/// of `VideoListRow` so the two lists feel like siblings
-/// (cover on the left, title + meta on the right).
-private 
-extension DownloadedVideosView {
-    /// 智能推薦：watch-later 清單係用戶親手標記「想睇」嘅片，
-    /// 係離線下載嘅最佳候選 — 過濾已下載/下載緊嘅之後展示。
+/// Subscribe at the row so another video's progress cannot refresh the list.
+private struct SmartDownloadButton: View {
+    let videoID: String
+    let isStarting: Bool
+    let action: () -> Void
+    @State private var state: VideoDownloadState = .notDownloaded
+
+    var body: some View {
+        Group {
+            switch state {
+            case .downloading(let progress):
+                ProgressView(value: progress).frame(width: 44)
+            case .downloaded:
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .accessibilityLabel("已下載")
+            case .failed, .notDownloaded:
+                Button(action: action) {
+                    Image(systemName: isStarting ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        .font(.title3)
+                }
+                .accessibilityLabel("下載影片")
+                .buttonStyle(.plain)
+                .disabled(isStarting)
+            }
+        }
+        .onReceive(VideoDownloadState.updates(for: videoID)) { next in
+            if next != state { state = next }
+        }
+    }
+}
+
+private extension DownloadedVideosView {
     func loadRecommendations() async {
         guard authStore.isLoggedIn else { return }
-        guard let videos = try? await repository.watchLaterVideos() else { return }
-        let downloaded = Set(DownloadStore.shared.records.map(\.bvid))
-        let active = Set(DownloadManager.shared.stateByBvid.keys)
+        guard let videos = try? await repository.watchLaterVideos(), !Task.isCancelled else { return }
+        var seen = Set(store.records.map(\.bvid))
+        let transfers = DownloadManager.shared.stateByBvid
         recommendations = videos.filter {
-            !downloaded.contains($0.bvid) && !active.contains($0.bvid)
+            transfers[$0.id]?.isDownloading != true && seen.insert($0.id).inserted
         }
     }
 
     func startSmartDownload(_ video: BiliVideo) {
-        guard !startingBvids.contains(video.bvid) else { return }
-        startingBvids.insert(video.bvid)
+        guard DownloadManager.shared.stateByBvid[video.id]?.isDownloading != true,
+              store.record(for: video.id) == nil,
+              startingBvids.insert(video.id).inserted else { return }
         Task {
+            defer { startingBvids.remove(video.id) }
             do {
                 let playback = try await repository.playback(for: video)
-                await MainActor.run {
-                    DownloadManager.shared.start(video: video, playback: playback)
-                    startingBvids.remove(video.bvid)
-                }
+                DownloadManager.shared.start(video: video, playback: playback)
             } catch {
-                await MainActor.run { startingBvids.remove(video.bvid) }
                 diagLog(.download, "smart download playback fetch failed",
-                        details: ["bvid": video.bvid, "error": "\(error)"])
+                        details: ["bvid": video.id, "error": "\(error)"])
             }
         }
     }
@@ -284,28 +258,21 @@ struct DownloadedVideoRow: View {
         .minute()
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: PaladalaTheme.Spacing.m) {
             ResilientImage(url: record.coverURL, maximumPixelSize: 480)
                 .frame(width: 120, height: 68)
-                .clipShape(Rectangle())
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
-            VStack(alignment: .leading, spacing: 4) {
+                .clipShape(.rect(cornerRadius: PaladalaTheme.Spacing.s))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
                 Text(record.title)
                     .font(PaladalaTheme.FontRole.cardTitle)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .textCase(.uppercase)
+                    .foregroundStyle(.primary)
                     .lineLimit(2)
                 Text(record.ownerName)
                     .font(PaladalaTheme.FontRole.labelMono)
-                    .foregroundStyle(PaladalaTheme.mutedInk)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                HStack(spacing: 8) {
+                HStack(spacing: PaladalaTheme.Spacing.s) {
                     Label(durationLabel, systemImage: "clock")
                     Label(record.sizeBytes.compactFileSize,
                           systemImage: "internaldrive")
@@ -313,12 +280,13 @@ struct DownloadedVideoRow: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 Text(record.downloadedAt.formatted(DownloadedVideoRow.downloadedAtFormat))
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
         }
-        .padding(PaladalaTheme.Spacing.m)
-        .paladalaStreetPanel(fill: PaladalaTheme.paper)
+        .padding(.vertical, PaladalaTheme.Spacing.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 
     /// `BiliVideo.duration` is in seconds.  Format as

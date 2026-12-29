@@ -40,3 +40,98 @@ final class LaunchMetricsTests: XCTestCase {
         )
     }
 }
+
+@MainActor
+final class DiagnosticLoggerTests: XCTestCase {
+    func test_rehydratesLast500ValidRecentEntriesAcrossBlocks() async throws {
+        let (url, diskQueue) = makeLogDestination()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let now = Date()
+        let oldDate = now.addingTimeInterval(-25 * 3600)
+        let longMessage = String(repeating: "跨", count: 50_000)
+        var data = Data()
+        for index in 0..<520 {
+            if index == 510 {
+                data.append(try entry("expired", timestamp: oldDate))
+                data.append(0x0A)
+                data.append(try entry("unknown category", timestamp: now, category: "UNKNOWN"))
+                data.append(0x0A)
+                data.append(contentsOf: [0xFF, 0x0A])
+            }
+            data.append(try entry(index == 511 ? longMessage : "entry \(index)", timestamp: now))
+            if index < 519 { data.append(0x0A) }
+        }
+        try data.write(to: url)
+
+        let logger = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        await flush(diskQueue)
+
+        let expected = (20..<520).map { $0 == 511 ? longMessage : "entry \($0)" }
+        XCTAssertTrue(logger.events.map(\.message) == expected)
+        XCTAssertEqual(logger.events.first?.details?["value"] as? String, "fixture")
+    }
+
+    func test_rehydrationRetainsLaunchEventsInMemoryAndAppendsThemOnceOnDisk() async throws {
+        let (url, diskQueue) = makeLogDestination()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = try entry("previous launch")
+        data.append(0x0A)
+        try data.write(to: url)
+
+        let logger = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        logger.log(.app, "current launch", details: ["count": 2])
+        await flush(diskQueue)
+
+        XCTAssertEqual(logger.events.map(\.message), ["previous launch", "current launch"])
+        XCTAssertEqual(logger.events.last?.details?["count"] as? Int, 2)
+        let reloaded = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        await flush(diskQueue)
+        XCTAssertEqual(reloaded.events.map(\.message), ["previous launch", "current launch"])
+        XCTAssertEqual(reloaded.events.last?.details?["count"] as? String, "2")
+    }
+
+    func test_clearDuringRehydrationKeepsOnlyLaterEvents() async throws {
+        let (url, diskQueue) = makeLogDestination()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = try entry("previous launch")
+        data.append(0x0A)
+        try data.write(to: url)
+
+        let logger = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        logger.log(.app, "before clear")
+        logger.clearHistory()
+        logger.log(.app, "after clear")
+        await flush(diskQueue)
+
+        XCTAssertEqual(logger.events.map(\.message), ["after clear"])
+        let reloaded = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        await flush(diskQueue)
+        XCTAssertEqual(reloaded.events.map(\.message), ["after clear"])
+    }
+
+    private func makeLogDestination() -> (URL, DispatchQueue) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jsonl")
+        return (url, DispatchQueue(label: "PaladalaTests.diagnosticLogger"))
+    }
+
+    private func entry(_ message: String, timestamp: Date = Date(), category: String = "APP") throws -> Data {
+        struct Fixture: Encodable {
+            let timestamp: Date
+            let category: String
+            let message: String
+            let details = ["value": "fixture"]
+        }
+        return try JSONEncoder().encode(Fixture(timestamp: timestamp, category: category, message: message))
+    }
+
+    private func flush(_ diskQueue: DispatchQueue) async {
+        await withCheckedContinuation { continuation in
+            diskQueue.async {
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+}

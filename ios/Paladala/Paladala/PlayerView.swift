@@ -16,7 +16,6 @@
 import AVFoundation
 import AVKit
 import SwiftUI
-import DesignSystem
 
 // MARK: - Inline surface
 
@@ -78,25 +77,17 @@ struct PlayerView: View {
             // PlayerTimedTextOverlay is now hosted inside
             // contentOverlayView so it persists into native fullscreen.
             ZStack {
-                if (controller.isBuffering || controller.playbackState == .preparing
-                || (controller.playerError != nil && controller.playerError?.recoveryAction != .signInAgain))
-                && !(controller.playerError?.recoveryAction == .signInAgain) {
+                if let error = controller.playerError {
+                    if controller.isRecovering {
+                        reconnectingOverlay
+                            .allowsHitTesting(false)
+                    } else {
+                        playbackErrorOverlay(error: error, controller: controller)
+                    }
+                } else if controller.isBuffering || controller.playbackState == .preparing {
                     loadingOverlay
                         .transition(.opacity)
                         .allowsHitTesting(false)
-                }
-
-                if let error = controller.playerError {
-                    if error.recoveryAction == .signInAgain {
-                        playbackErrorOverlay(error: error, controller: controller)
-                            .transition(.opacity)
-                    } else {
-                        // Retryable errors are auto-retried by the
-                        // controller — the user sees a reconnecting
-                        // spinner, never a dead-end error panel.
-                        reconnectingOverlay
-                            .transition(.opacity)
-                    }
                 }
 
                 SponsorSkipToast()
@@ -165,17 +156,13 @@ struct PlayerView: View {
                 style: PaladalaTheme.cornerStyle
             )
         )
-        .accessibilityLabel("Reconnecting")
+        .accessibilityLabel("正在重新連線")
     }
 
     /// Spinner + KB/s readout shown during stalls.
     private var loadingOverlay: some View {
         VStack(spacing: 6) {
-            if PaladalaTheme.activeVariant == .expressive {
-                DSLoadingIndicator(size: 32, contained: true)
-            } else {
-                ProgressView().tint(.white).controlSize(.regular)
-            }
+            ProgressView().tint(.white).controlSize(.regular)
             Text(formatNetworkSpeed(controller.networkSpeed))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.9))
@@ -190,7 +177,7 @@ struct PlayerView: View {
             )
         )
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Loading video")
+        .accessibilityLabel("正在載入影片")
     }
 
     private func formatNetworkSpeed(_ bytesPerSecond: Double) -> String {
@@ -242,6 +229,7 @@ struct PlayerView: View {
                     .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
             .tint(.white)
             .foregroundStyle(.black)
         }
@@ -260,7 +248,7 @@ private struct SponsorSkipToast: View {
     var body: some View {
         Group {
             if show, let segment {
-                HStack(spacing: 6) {
+                HStack(spacing: PaladalaTheme.Spacing.s) {
                     Image(systemName: "forward.fill")
                         .font(.caption.weight(.bold))
                         .symbolEffect(.bounce, value: show)
@@ -270,21 +258,9 @@ private struct SponsorSkipToast: View {
                         .font(.caption.weight(.bold))
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(PaladalaTheme.biliPink)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(.black, lineWidth: PaladalaTheme.borderWidth)
-                }
-                .background {
-                    Rectangle()
-                        .fill(.black)
-                        .offset(
-                            x: PaladalaTheme.hardShadowOffset,
-                            y: PaladalaTheme.hardShadowOffset
-                        )
-                }
+                .padding(.horizontal, PaladalaTheme.Spacing.m)
+                .padding(.vertical, PaladalaTheme.Spacing.s)
+                .background(.black.opacity(0.72), in: Capsule())
                 .scaleEffect(show ? 1 : 0.5, anchor: .top)
                 .opacity(show ? 1 : 0)
                 .offset(y: show ? 0 : -20)
@@ -407,21 +383,15 @@ struct FullscreenPlayerView: View {
             // button is anchored to the trailing edge so a long
             // video title shrinks the pill rather than clipping
             // the button off-screen.
-            HStack(spacing: 8) {
+            HStack(spacing: PaladalaTheme.Spacing.s) {
                 Text(video.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        .black.opacity(0.55),
-                        in: RoundedRectangle(
-                            cornerRadius: PaladalaTheme.cornerRadius,
-                            style: PaladalaTheme.cornerStyle
-                        )
-                    )
-                Spacer(minLength: 8)
+                    .padding(.horizontal, PaladalaTheme.Spacing.m)
+                    .padding(.vertical, PaladalaTheme.Spacing.s)
+                    .background(.black.opacity(0.72), in: Capsule())
+                Spacer(minLength: PaladalaTheme.Spacing.s)
                 if let shareURL = video.shareURL {
                     ShareLink(
                         item: shareURL,
@@ -429,21 +399,29 @@ struct FullscreenPlayerView: View {
                         label: {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(8)
-                                .background(.black.opacity(0.72))
-                                .overlay {
-                                    Rectangle()
-                                        .strokeBorder(.white, lineWidth: 1)
-                                }
+                                .frame(width: 44, height: 44)
                         }
                     )
+                    .buttonStyle(PlayerOverlayGlassButtonStyle())
                     .accessibilityLabel(L10n.common.share)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
+            .padding(.horizontal, PaladalaTheme.Spacing.l)
+            .padding(.top, PaladalaTheme.Spacing.s)
         }
+    }
+}
+
+/// Floating player buttons stay legible over bright frames and fallback materials.
+struct PlayerOverlayGlassButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.white)
+            .background(.black.opacity(0.72), in: Capsule())
+            .contentShape(Capsule())
+            .paladalaGlassSurface(in: Capsule(), tint: .black.opacity(0.4), interactive: true)
+            .environment(\.colorScheme, .dark)
+            .opacity(configuration.isPressed ? 0.8 : 1)
     }
 }
 
@@ -703,7 +681,7 @@ private struct FullscreenPlayerOverlay: View {
             // A failed stream in fullscreen used to be a silent
             // black frame — surface the error + recovery action
             // exactly like the inline surface does.
-            if let error = controller.playerError, error.recoveryAction == .signInAgain {
+            if let error = controller.playerError, !controller.isRecovering {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.title)
@@ -731,6 +709,7 @@ private struct FullscreenPlayerOverlay: View {
                             .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
                 }
                 .padding(20)
                 .background(
@@ -862,10 +841,7 @@ private struct PlayerTimedTextOverlay: View {
                     .multilineTextAlignment(mode == .fullscreen ? .center : .leading)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(.black.opacity(0.68))
-                    .overlay {
-                        Rectangle().strokeBorder(.white.opacity(0.8), lineWidth: 1)
-                    }
+                    .background(.black.opacity(0.72), in: Capsule())
             }
         }
     }
@@ -878,10 +854,7 @@ private struct PlayerTimedTextOverlay: View {
             .lineLimit(2)
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .background(.black.opacity(0.72))
-            .overlay {
-                Rectangle().strokeBorder(.white.opacity(0.85), lineWidth: 1)
-            }
+            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -1119,8 +1092,8 @@ private enum DoubleTapZone {
 }
 
 /// Big SF Symbol badge that flashes on top of the player
-/// when a double-tap is recognised. Drawn with a black
-/// shadow so it stays legible over bright video frames.
+/// when a double-tap is recognised. A dark fill keeps it legible
+/// over bright video frames.
 private struct DoubleTapBadge: View {
     let symbol: String
 
@@ -1128,11 +1101,8 @@ private struct DoubleTapBadge: View {
         Image(systemName: symbol)
             .font(.system(size: 88, weight: .bold))
             .foregroundStyle(.white)
-            .padding(20)
-            .background(.black.opacity(0.66))
-            .overlay {
-                Rectangle().strokeBorder(.white, lineWidth: 1)
-            }
+            .padding(PaladalaTheme.Spacing.xl)
+            .background(.black.opacity(0.72), in: Capsule())
     }
 }
 
@@ -1336,24 +1306,21 @@ struct NativeInlinePlayerRepresentable: UIViewControllerRepresentable {
             }
         }
 
-        /// Whether the player was actively playing before the
-        /// fullscreen transition began, so we can resume on
-        /// dismiss (AVKit pauses when exiting native fullscreen).
-        private var wasPlayingBeforeFullscreen = false
-
-        // PR-C Task 5: see the note on the first
-        // `AVPlayerViewControllerDelegate` cluster above;
-        // these witnesses follow the same `nonisolated`
-        // shape so Swift 6 accepts the conformance.
-
+        // AVKit registers the completion synchronously during the
+        // transition. Deferring with Task can miss a fast dismissal.
         nonisolated func playerViewController(
             _ playerViewController: AVPlayerViewController,
             willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
         ) {
-            NSLog("[Paladala][fullscreen] willBeginFullScreen")
-            Task { @MainActor in
-                self.wasPlayingBeforeFullscreen = self.playerController.player.timeControlStatus == .playing
-                self.playerController.isNativeFullscreenActive = true
+            MainActor.assumeIsolated {
+                let controller = playerController
+                diagLog(.fullscreen, "AVKit entered fullscreen", details: [
+                    "position": controller.continuationTime, "rate": controller.player.rate
+                ])
+                controller.isNativeFullscreenActive = true
+                coordinator.animate(alongsideTransition: nil) { [weak controller] context in
+                    if context.isCancelled { controller?.isNativeFullscreenActive = false }
+                }
             }
         }
 
@@ -1361,18 +1328,22 @@ struct NativeInlinePlayerRepresentable: UIViewControllerRepresentable {
             _ playerViewController: AVPlayerViewController,
             willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
         ) {
-            NSLog("[Paladala][fullscreen] willEndFullScreen, wasPlaying=%d", wasPlayingBeforeFullscreen)
-            Task { @MainActor in
-                coordinator.animate(alongsideTransition: nil) { [weak self] context in
-                    NSLog("[Paladala][fullscreen] willEndFullScreen completion, cancelled=%d", context.isCancelled ? 1 : 0)
-                    guard let self, !context.isCancelled else { return }
-                    self.playerController.isNativeFullscreenActive = false
-                    // AVKit pauses when exiting native fullscreen.
-                    // Resume if it was playing before entering.
-                    if self.wasPlayingBeforeFullscreen {
-                        self.playerController.player.play()
-                    }
+            MainActor.assumeIsolated {
+                let controller = playerController
+                let wasPlaying = controller.transportIsActive
+                diagLog(.fullscreen, "AVKit leaving fullscreen", details: [
+                    "position": controller.continuationTime, "rate": controller.player.rate,
+                    "playing": controller.isPlaying
+                ])
+                let registered = coordinator.animate(alongsideTransition: nil) { [weak controller] context in
+                    guard !context.isCancelled, let controller else { return }
+                    controller.isNativeFullscreenActive = false
+                    diagLog(.fullscreen, "AVKit returned inline", details: [
+                        "position": controller.continuationTime, "rate": controller.player.rate
+                    ])
+                    if wasPlaying { controller.resumeIfNotFinished() }
                 }
+                if !registered { controller.isNativeFullscreenActive = false }
             }
         }
     }

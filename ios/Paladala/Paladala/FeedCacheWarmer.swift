@@ -61,11 +61,11 @@ final class FeedCacheWarmer {
     /// closes the loop: view models call it after a successful
     /// replace-load so the *next* launch can paint the first
     /// frame from cache.
-    func write(cards: [BiliVideo], key: String) {
-        let capturedDirectory = directory
-        Task.detached(priority: .background) {
+    @discardableResult
+    func write(cards: [BiliVideo], key: String) -> Task<Void, Never> {
+        Task.detached(priority: .background) { [directory] in
             FeedCacheWarmer.writeSync(
-                directory: capturedDirectory,
+                directory: directory,
                 key: key,
                 cards: cards
             )
@@ -92,10 +92,8 @@ final class FeedCacheWarmer {
         return .success(envelope.cards)
     }
 
-    /// Synchronous file write — runs on a detached task.  Writes
-    /// atomically: encodes the envelope, writes to a sibling temp
-    /// file, and renames over the destination.  A crash mid-write
-    /// therefore leaves the previous good snapshot in place.
+    /// Synchronous write on a detached task. Foundation writes to a
+    /// temporary file and atomically replaces the previous snapshot.
     private nonisolated static func writeSync(
         directory: URL,
         key: String,
@@ -108,17 +106,9 @@ final class FeedCacheWarmer {
             return
         }
         let finalURL = directory.appendingPathComponent("\(key).json")
-        let tempURL = directory.appendingPathComponent("\(key).json.tmp")
         do {
-            try data.write(to: tempURL, options: .atomic)
-            // Atomic-rename step: even if the process is killed
-            // between the encode and the rename, the previous
-            // good snapshot survives.
-            if FileManager.default.fileExists(atPath: finalURL.path) {
-                _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: tempURL)
-            } else {
-                try FileManager.default.moveItem(at: tempURL, to: finalURL)
-            }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: finalURL, options: .atomic)
             diagLog(.feed, "seed_cache_written",
                     details: ["key": key, "count": cards.count])
         } catch {
@@ -130,17 +120,9 @@ final class FeedCacheWarmer {
         }
     }
 
-    /// `Application Support/Paladala/`. Created on first access. Uses
-    /// `try!` because the OS guarantees this directory is writable;
-    /// failing here is unrecoverable. `nonisolated` so the `static let
-    /// shared` initializer (a non-isolated context) can read it.
-    nonisolated static var defaultDirectory: URL {
-        let fm = FileManager.default
-        let dir = try! fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                              appropriateFor: nil, create: true)
-            .appendingPathComponent("Paladala", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+    /// Directory creation belongs to the background writer.
+    private nonisolated static var defaultDirectory: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("Paladala", isDirectory: true)
     }
 }
 

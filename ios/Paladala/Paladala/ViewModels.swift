@@ -5,32 +5,13 @@ import Foundation
 final class HomeViewModel: ObservableObject {
     @Published var category: HomeCategory = .recommend
     @Published var popularSubCategory: PopularSubCategory = .comprehensive
-    @Published var searchQuery = ""
+    @Published private(set) var searchQuery = ""
+    /// The keyword shared by the current result set and every page it appends.
+    @Published private(set) var submittedSearchQuery = ""
     @Published var videos: [BiliVideo] = []
-    @Published var searchUsers: [BiliUserSearchResult] = []
-    /// Keystroke-rate search suggestions. Surfaced by the
-    /// home view via `.searchSuggestions(_:)` so the
-    /// `.searchable` modifier can show them inline as the
-    /// user types. Empty while the user isn't actively
-    /// typing in the search field.
-    ///
-    /// `suggestionsInFlight` is bumped every time we kick
-    /// off a suggest call so older in-flight requests can
-    /// short-circuit when the user types another character
-    /// before the previous response arrives — without it
-    /// the user sees the suggestions for an older term
-    /// flash in after a newer one is rendered.
-    @Published var searchSuggestions: [BiliSearchSuggestion] = []
-    /// True while a suggest call is pending. Lets the
-    /// view render a subtle "loading" affordance without
-    /// taking over the keyboard.
-    @Published var suggestionsInFlight = false
-    /// Set when a "全部" search (the merged five-slot
-    /// `searchAll(...)` call) is pending or has finished.
-    /// Used to render a top progress strip while the
-    /// combined search result page populates.
-    @Published var allSearchResults: BiliAllSearchResults?
-    @Published var allSearchInFlight = false
+    @Published private(set) var searchUsers: [BiliUserSearchResult] = []
+    @Published private(set) var searchSuggestions: [String] = []
+    @Published private(set) var isLoadingSearchUsers = false
     @Published var liveRooms: [BiliLiveRoom] = []
     /// Dynamic feed rendered on the 关注 tab. Lives in parallel to
     /// `videos` / `liveRooms` because the upstream envelope is a
@@ -50,44 +31,51 @@ final class HomeViewModel: ObservableObject {
     /// expose this so the home view can render an "离线样例" caption and
     /// so the pagination footer can offer a "重新加载" action.
     @Published var isShowingBundledFallback = false
-    /// Flips `false → true` the first time the home feed paints
-    /// with real videos, so the staggered fan-in animation in
-    /// `HomeView` only runs once per session and only on the
-    /// *initial* load (not on category switches or
-    /// refreshes). The view reads this with `.animation(_,
-    /// value:)` so re-flipping is a no-op once the cards are
-    /// already on screen.
-    @Published var firstPageAnimated = false
-    /// PR-A Task 9: gates the .task bootstrap block. Set to true
-    /// after the first seedFromCache(...) call (cache hit) OR
-    /// after the surrounding .task block completes its load — see
-    /// HomeView.task. Persists across tab switches via SwiftUI's
-    /// @StateObject identity, so the seed runs at most once per
-    /// view-model lifetime (re-appearance is a no-op; pull-to-refresh
-    /// is the manual path).
+    // Until the session is restored and both initial sources have been
+    // checked, show placeholders instead of briefly offering an empty-feed retry.
     @Published private(set) var didBootstrap = false
-
     private var page = 1
     private var requestGeneration: UInt64 = 0
     private var recommendFreshIndex = 0
+    private var searchTask: Task<Void, Never>?
+    private var searchPaginationTask: Task<Void, Never>?
+    private var suggestionTask: Task<Void, Never>?
 
-    /// PR-A Task 9: paint the first frame from the on-disk feed
-    /// snapshot if one is present. Sets `didBootstrap = true` so
-    /// the .task block does not attempt to re-seed on re-appearance.
-    /// Caller is expected to gate this on `!didBootstrap`.
-    func seedFromCache(_ cards: [BiliVideo]) {
-        self.videos = cards
-        self.didBootstrap = true
+    /// Race the disk snapshot and live feed so either source can paint first.
+    func bootstrap(
+        repository: PaladalaRepository,
+        accountMid: Int64 = 0,
+        readCache: @escaping @MainActor @Sendable () async -> [BiliVideo]? = {
+            await FeedCacheWarmer.shared.seedFromCache(key: "home")
+        }
+    ) async {
+        guard !didBootstrap, category == .recommend, !Task.isCancelled else { return }
+        let requestID = prepareLoad(preservingExistingContent: true)
+        LaunchMetrics.shared.mark(.firstFeedNetworkStart)
+        async let live: Void = refreshInitialFeed(
+            repository: repository, accountMid: accountMid, requestID: requestID
+        )
+        if let cached = await readCache(), !cached.isEmpty, !Task.isCancelled,
+           isCurrentRequest(requestID), category == .recommend, videos.isEmpty {
+            videos = cached
+            errorMessage = nil
+            isShowingBundledFallback = false
+            LaunchMetrics.shared.mark(.firstFeedCached)
+        }
+        await live
+        if !Task.isCancelled, isCurrentRequest(requestID) {
+            didBootstrap = true
+        }
     }
 
-    /// PR-A Task 9: separate from `seedFromCache(_:)` so the .task
-    /// block can mark the bootstrap complete even when the cache
-    /// missed (otherwise a cache miss would re-run the seed + load
-    /// on every view re-appearance). The setter on `didBootstrap`
-    /// stays private; this is the only legitimate outside path.
-    func markBootstrapped() {
-        didBootstrap = true
+    private func refreshInitialFeed(repository: PaladalaRepository, accountMid: Int64, requestID: UInt64) async {
+        guard isCurrentRequest(requestID), category == .recommend else { return }
+        await finishLoad(repository: repository, accountMid: accountMid, requestID: requestID, keepSnapshot: true)
+        if !Task.isCancelled, isCurrentRequest(requestID) {
+            LaunchMetrics.shared.mark(.firstFeedNetworkComplete)
+        }
     }
+
     /// The maximum number of items the upstream endpoint will return in one
     /// request. Once we get fewer than this many results we know we are at
     /// the end of the feed.
@@ -98,6 +86,12 @@ final class HomeViewModel: ObservableObject {
         accountMid: Int64 = 0,
         preservingExistingContent: Bool = false
     ) async {
+        didBootstrap = true
+        let requestID = prepareLoad(preservingExistingContent: preservingExistingContent)
+        await finishLoad(repository: repository, accountMid: accountMid, requestID: requestID)
+    }
+
+    private func prepareLoad(preservingExistingContent: Bool = false) -> UInt64 {
         let requestID = beginNewRequestGeneration()
         page = 1
         // A disk-seeded first frame should remain visible while the live
@@ -126,25 +120,25 @@ final class HomeViewModel: ObservableObject {
         // = true even after the live API returns, and the user would see
         // the bundled list for a beat before the new data overwrites it.
         isShowingBundledFallback = false
-        await loadPage(repository: repository, accountMid: accountMid, replacing: true, requestID: requestID)
+        return requestID
+    }
+
+    private func finishLoad(
+        repository: PaladalaRepository,
+        accountMid: Int64 = 0,
+        requestID: UInt64,
+        keepSnapshot: Bool = false
+    ) async {
+        await loadPage(
+            repository: repository, accountMid: accountMid, replacing: true, requestID: requestID,
+            keepSnapshot: keepSnapshot
+        )
         guard isCurrentRequest(requestID) else {
             diagLog(.network, "load discarded — stale request generation",
                     details: ["category": category.rawValue])
             return
         }
         isLoading = false
-        if category == .search {
-            diagLog(.network, "search load finished",
-                    details: ["videos": videos.count, "users": searchUsers.count,
-                              "error": errorMessage ?? "none"])
-        }
-        // Trigger the one-shot fan-in animation in `HomeView` only
-        // when this is the first successful load of the session
-        // (skip refreshes / category switches). The `!isShowingBundledFallback`
-        // guard avoids animating a fan-in over the offline sample.
-        if !firstPageAnimated, !videos.isEmpty, !isShowingBundledFallback {
-            firstPageAnimated = true
-        }
     }
 
     func loadMore(repository: PaladalaRepository, accountMid: Int64 = 0) async {
@@ -217,19 +211,14 @@ final class HomeViewModel: ObservableObject {
         }
     }
 
-    func applyIntentSearch(_ query: String, repository: PaladalaRepository, accountMid: Int64 = 0) async {
-        guard !query.isEmpty else { return }
-        category = .search
-        searchQuery = query
-        await load(repository: repository, accountMid: accountMid)
-    }
-
     private func loadPage(
         repository: PaladalaRepository,
         accountMid: Int64,
         replacing: Bool,
-        requestID: UInt64
+        requestID: UInt64,
+        keepSnapshot: Bool = false
     ) async {
+        let category = self.category
         do {
             if category == .follow {
                 await loadDynamicPage(repository: repository, accountMid: accountMid, replacing: replacing, requestID: requestID)
@@ -242,23 +231,21 @@ final class HomeViewModel: ObservableObject {
                 hasMore = false
                 isShowingBundledFallback = false
             } else {
-                if category == .search && replacing {
-                    searchUsers = (try? await repository.searchUsers(keyword: searchQuery)) ?? []
-                } else if category != .search {
-                    searchUsers = []
-                }
                 let next = try await repository.feed(
                     category: category,
-                    searchQuery: searchQuery,
+                    searchQuery: submittedSearchQuery,
                     popularSubCategory: popularSubCategory,
                     page: page,
                     recommendFreshIndex: category == .recommend ? recommendFreshIndex : 0,
                     isRefresh: replacing
                 )
                 guard isCurrentRequest(requestID) else { return }
+                if keepSnapshot, category != self.category { return }
+                if category == .search || keepSnapshot { try Task.checkCancellation() }
                 if category == .recommend {
                     recommendFreshIndex += 1
                 }
+                if keepSnapshot, next.isEmpty { return }
                 if replacing {
                     videos = next
                     // **Build 250 fix**: write the seed snapshot
@@ -285,7 +272,7 @@ final class HomeViewModel: ObservableObject {
                 // the "重新加载" / "换一批" action instead of a phantom next
                 // page. Otherwise `hasMore` follows the pageSize heuristic
                 // so we know whether to keep paginating.
-                let fromBundled = page == 1 && next.allSatisfy { video in
+                let fromBundled = category != .search && page == 1 && next.allSatisfy { video in
                     BundledFeedService.knownBVids.contains(video.bvid)
                 }
                 isShowingBundledFallback = fromBundled
@@ -397,104 +384,112 @@ final class HomeViewModel: ObservableObject {
         requestID == requestGeneration
     }
 
-    // MARK: instant search
+    // MARK: Search
 
-    /// Generation counter for the keystroke-rate suggest
-    /// pipeline. Bumped every time `searchQuery` flips so
-    /// in-flight suggest calls for an older term can
-    /// short-circuit when their response arrives (the user
-    /// already moved on).
-    private var suggestGeneration: UInt64 = 0
-    /// Handle to the currently-running suggest debounce
-    /// task. Cancelled on every new keystroke so only the
-    /// most recent one ever fires the network call.
-    private var suggestDebounceTask: Task<Void, Never>?
+    func updateSearchQuery(_ query: String, repository: PaladalaRepository) {
+        guard query != searchQuery else { return }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousTerm = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchQuery = query
+        guard term != previousTerm else { return }
+        clearSuggestions()
+        guard !term.isEmpty else { return }
 
-    /// Debounced keystroke handler for the home search field.
-    /// Cancels any pending suggest debounce when called again,
-    /// then schedules a new one 120 ms out.  The 120 ms value
-    /// matches the probe-verified latency floor for the
-    /// `s.search.bilibili.com/main/suggest` endpoint (~100 ms
-    /// median) — long enough that a fast typist only fires
-    /// once or twice, short enough that the suggestions feel
-    /// instant.
-    func searchQueryChanged(_ query: String, repository: PaladalaRepository) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            // Empty query — clear suggestions immediately.
-            suggestDebounceTask?.cancel()
-            suggestDebounceTask = nil
-            searchSuggestions = []
-            suggestionsInFlight = false
-            return
-        }
-        suggestDebounceTask?.cancel()
-        let generation = suggestGeneration
-        suggestDebounceTask = Task { [weak self] in
-            // 120 ms debounce — picked against the ~100 ms
-            // median round-trip the probe measured; the
-            // debounce equals the round-trip so a fast typist
-            // sees suggestions for the *previous* term, not
-            // every intermediate one.
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled else { return }
-            await self?.runSuggest(term: trimmed, generation: generation, repository: repository)
+        suggestionTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+                let suggestions = try await repository.searchSuggestions(for: term)
+                try Task.checkCancellation()
+                var seen = Set<String>()
+                self?.searchSuggestions = suggestions.map(\.displayName).filter {
+                    !$0.isEmpty && seen.insert($0).inserted
+                }
+            } catch {
+                // Suggestions are optional, including when a newer edit cancels them.
+            }
         }
     }
 
-    /// Internal: actually fire the suggest call, but only
-    /// commit the result if no newer keystroke bumped
-    /// `suggestGeneration` in the meantime.
-    private func runSuggest(term: String, generation: UInt64, repository: PaladalaRepository) async {
-        suggestionsInFlight = true
-        defer { suggestionsInFlight = false }
-        do {
-            let suggestions = try await repository.searchSuggestions(for: term)
-            // Drop the result if a newer keystroke has fired.
-            guard generation == suggestGeneration else { return }
-            searchSuggestions = suggestions
-        } catch {
-            // Silent — failed suggest calls just leave the
-            // suggestion strip empty so the keyboard flow is
-            // never blocked by an upstream hiccup.
-            guard generation == suggestGeneration else { return }
-            searchSuggestions = []
-        }
-    }
-
-    /// Cancel any in-flight suggest debounce and clear
-    /// suggestions. Called from `.searchable` when the user
-    /// dismisses the search field or submits the query.
     func clearSuggestions() {
-        suggestDebounceTask?.cancel()
-        suggestDebounceTask = nil
-        searchSuggestions = []
-        suggestionsInFlight = false
+        suggestionTask?.cancel()
+        suggestionTask = nil
+        if !searchSuggestions.isEmpty { searchSuggestions = [] }
     }
 
-    /// "全部" search — runs all five type slots in parallel
-    /// via the repository's pass-through.  Populates
-    /// `allSearchResults` so the search result view can
-    /// render the merged "全部 / 视频 / UP 主 / 番剧 / 直播
-    /// / 专栏" sections in a single scroll view.
-    func runAllSearch(repository: PaladalaRepository) async {
-        let keyword = searchQuery
-        guard !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            allSearchResults = nil
-            return
+    @discardableResult
+    func submitSearch(_ query: String, repository: PaladalaRepository) -> Task<Void, Never>? {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return nil }
+
+        searchTask?.cancel()
+        searchPaginationTask?.cancel()
+        searchPaginationTask = nil
+        clearSuggestions()
+        if searchQuery != query { searchQuery = query }
+        if submittedSearchQuery != keyword { submittedSearchQuery = keyword }
+        if category != .search { category = .search }
+
+        let requestID = prepareLoad()
+        isLoadingSearchUsers = true
+
+        let task = Task { [weak self] in
+            guard let self, self.isCurrentRequest(requestID) else { return }
+            defer {
+                if self.isCurrentRequest(requestID) {
+                    self.searchTask = nil
+                    if self.isLoading { self.isLoading = false }
+                    if self.isLoadingSearchUsers { self.isLoadingSearchUsers = false }
+                }
+            }
+            guard !Task.isCancelled else { return }
+
+            // Let each result type publish as soon as its own request completes.
+            async let users: Void = self.loadSearchUsers(
+                keyword: keyword, repository: repository, requestID: requestID
+            )
+            await self.finishLoad(repository: repository, requestID: requestID)
+            await users
+            guard self.isCurrentRequest(requestID) else { return }
+            diagLog(.network, "search load finished",
+                    details: ["videos": self.videos.count, "users": self.searchUsers.count,
+                              "error": self.errorMessage ?? "none"])
         }
-        allSearchInFlight = true
-        defer { allSearchInFlight = false }
-        do {
-            allSearchResults = try await repository.searchAll(keyword: keyword, page: 1)
-        } catch {
-            allSearchResults = nil
+        searchTask = task
+        return task
+    }
+
+    private func loadSearchUsers(keyword: String, repository: PaladalaRepository, requestID: UInt64) async {
+        guard !Task.isCancelled else { return }
+        let users = try? await repository.searchUsers(keyword: keyword)
+        guard isCurrentRequest(requestID) else { return }
+        if !Task.isCancelled, let users, !users.isEmpty { searchUsers = users }
+        isLoadingSearchUsers = false
+    }
+
+    func loadMoreSearchResults(repository: PaladalaRepository) {
+        guard searchPaginationTask == nil, !isLoading, hasMore else { return }
+        let keyword = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty, keyword == submittedSearchQuery else { return }
+
+        let requestID = requestGeneration
+        searchPaginationTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.isCurrentRequest(requestID) else { return }
+            await self.loadMore(repository: repository)
+            guard self.isCurrentRequest(requestID) else { return }
+            self.searchPaginationTask = nil
         }
     }
 }
 
 @MainActor
 final class VideoDetailViewModel: ObservableObject {
+    // The metadata endpoint can return the first part even when a
+    // different part was opened. Keep the requested stream identity.
+    private let requestedVideo: BiliVideo
+    var playbackVideo: BiliVideo {
+        requestedVideo.cid > 0 ? requestedVideo : detail
+    }
+
     @Published var detail: BiliVideo
     @Published var playback: BiliPlayback?
     @Published var isPlaying: Bool = true
@@ -517,18 +512,19 @@ final class VideoDetailViewModel: ObservableObject {
     @Published var commentsErrorMessage: String?
     @Published var commentsHasMore = false
     @Published var commentsTotalCount = 0
-    /// YouTube-style "next up" rail. Populated once per
-    /// `bvid` from `/x/web-interface/archive/related`. Empty
-    /// when the upstream returns nothing or the request
-    /// fails — the view hides the rail in that case rather
-    /// than surfacing an error.
     @Published var relatedVideos: [BiliVideo] = []
+    @Published private(set) var relatedVideosLoading = false
     /// The index in `relatedVideos` of the video the auto-play
     /// queue is currently advancing toward. `nil` when auto-
     /// play is off or the queue is empty. Increments as each
     /// next-up finishes; `consumeNextUp()` returns the entry
     /// and bumps the index.
     @Published var nextUpIndex: Int? = nil
+
+    var nextUpVideoID: String? {
+        guard let nextUpIndex, relatedVideos.indices.contains(nextUpIndex) else { return nil }
+        return relatedVideos[nextUpIndex].id
+    }
     /// Current comment-list sort. Default `.hot` to match the previous
     /// behaviour (no `mode` parameter, the upstream default). The view
     /// writes through to this and to `@AppStorage` when the user
@@ -617,115 +613,19 @@ final class VideoDetailViewModel: ObservableObject {
     private var nextCommentCursor: CommentCursor?
 
     init(video: BiliVideo, localRecord: DownloadRecord? = nil) {
+        self.requestedVideo = video
         self.detail = video
-        // If we are opening a downloaded video, construct
-        // a `BiliPlayback` with a `localContext` so the
-        // `LocalHLSProxyServer` reads the init / media
-        // bytes from disk instead of the upstream CDN.
-        // No network call is made for offline playback —
-        // the user can be on airplane mode and the video
-        // will still play.
-        if let record = localRecord,
-           Self.localPlaybackReady(for: record) {
-            let directory = DownloadStore.shared.readyDirectory(
-                for: record.bvid
-            )
-            // Look up the merged mp4 files the download
-            // manager writes at completion time.  When both
-            // are present we hand them to the player so it
-            // can take the direct-file branch and skip the
-            // local HLS proxy entirely.  When only the
-            // legacy 4-file layout is on disk (an old
-            // download made before the merge step landed),
-            // both URLs come back nil and the proxy path
-            // stays in effect.
-            let merged = DownloadStore.shared.mergedFileURLs(
-                for: record.bvid
-            )
-            self.playback = BiliPlayback(
-                dash: record.dash,
-                fallbackURL: nil,
-                referer: record.referer,
-                resumeTime: 0,
-                localContext: LocalPlaybackContext(
-                    directory: directory,
-                    mergedVideo: merged.video,
-                    mergedAudio: merged.audio
-                )
-            )
-        } else if let record = localRecord {
-            diagLog(.playback,
-                    "local record opened but offline bytes incomplete",
-                    details: ["bvid": record.bvid])
+        if let localRecord {
+            self.playback = DownloadStore.shared.localPlayback(for: localRecord)
         }
-        // Initial state — must come before the publisher
-        // subscriptions below so the first emission does
-        // not see a stale `downloadState`.
-        refreshVideoDownloadState()
-        // Subscribe to both the on-disk records (the source
-        // of truth for "already downloaded") and the in-flight
-        // download state (the source of truth for "currently
-        // downloading").  We deliberately do NOT use
-        // `objectWillChange` forwarding because SwiftUI views
-        // observe `$downloadState` directly via
-        // `model.$downloadState` (or via a `@Binding`).
-        cancellables.append(
-            DownloadStore.shared.$records
-                .sink { [weak self] _ in
-                    self?.refreshVideoDownloadState()
-                }
-        )
-        cancellables.append(
-            DownloadManager.shared.$stateByBvid
-                .sink { [weak self] _ in
-                    self?.refreshVideoDownloadState()
-                }
-        )
-        cancellables.append(
-            DownloadManager.shared.$progress
-                .sink { [weak self] _ in
-                    self?.refreshVideoDownloadState()
-                }
-        )
-    }
-
-    /// Combine the two sources of truth (on-disk records +
-    /// in-flight download state) into the single
-    /// `downloadState` enum the UI observes.
-    private func refreshVideoDownloadState() {
-        let bvid = detail.bvid
-        if let record = DownloadStore.shared.record(for: bvid) {
-            if downloadState != .downloaded(record: record) {
-                downloadState = .downloaded(record: record)
+        // An AID-only card can gain a BVID when detail refreshes.
+        downloadSubscription = $detail.map(\.id)
+            .removeDuplicates()
+            .map { VideoDownloadState.updates(for: $0) }
+            .switchToLatest()
+            .sink { [weak self] state in
+                if self?.downloadState != state { self?.downloadState = state }
             }
-            return
-        }
-        if let mgrState = DownloadManager.shared.stateByBvid[bvid] {
-            switch mgrState {
-            case .downloading:
-                let progress = DownloadManager.shared.progress[bvid] ?? 0
-                let next: VideoDownloadState = .downloading(progress: progress)
-                if downloadState != next { downloadState = next }
-            case .failed(let message):
-                if downloadState != .failed(message: message) {
-                    downloadState = .failed(message: message)
-                }
-            case .downloaded:
-                // The `DownloadStore` subscription will
-                // resolve this to `.downloaded(record:)` as
-                // soon as the store sees the new manifest.
-                break
-            case .notDownloaded:
-                // `DownloadManager` clears the entry on
-                // cancel, so we should drop back to the
-                // "not downloaded" state — fall through.
-                break
-            }
-            return
-        }
-        if downloadState != .notDownloaded {
-            downloadState = .notDownloaded
-        }
     }
 
     /// User tapped the download button.  Behaviour depends on
@@ -739,7 +639,7 @@ final class VideoDetailViewModel: ObservableObject {
     ///     the row in the downloads list to remove it).
     ///   - `.failed`        → start a fresh download attempt.
     func onDownloadTap() {
-        let bvid = detail.bvid
+        let bvid = detail.id
         switch downloadState {
         case .notDownloaded, .failed:
             guard let playback else { return }
@@ -844,218 +744,38 @@ final class VideoDetailViewModel: ObservableObject {
     /// to the nearest keyframe).
     func seekAIOutline(toSeconds seconds: Double, controller: PlayerController?) {
         guard let controller else { return }
-        let duration = controller.duration
-        let target: Double
-        if duration > 0 {
-            target = max(0, min(duration, seconds))
-        } else {
-            target = max(0, seconds)
-        }
-        let offset = target - controller.currentTime
-        controller.seek(by: offset)
+        controller.seek(to: seconds)
     }
 
-    private var cancellables: [AnyCancellable] = []
+    private var downloadSubscription: AnyCancellable?
 
-    /// Verify that the bytes backing `record` are still on
-    /// disk and the local proxy can serve them.  Returns
-    /// `true` only when every track implied by the saved
-    /// manifest is backed by both its `*.init` and
-    /// `*.media` files in the ready directory.
-    ///
-    /// The `DownloadStore` manifest is the source of truth
-    /// for "user has downloaded this" — but the bytes
-    /// themselves live under `Caches/` and iOS may purge
-    /// them under storage pressure.  Without this guard
-    /// the local-fallback branch in `load()` would build a
-    /// `BiliPlayback` pointing at a directory whose files
-    /// are gone, and `LocalHLSProxyServer.proxyLocalSegment`
-    /// would 404 every segment (`LocalHLSProxyServer.swift`
-    /// "missing local file").
-    private static func localPlaybackReady(
-        for record: DownloadRecord
-    ) -> Bool {
-        // `record.dash` is non-optional on `DownloadRecord`
-        // (contrast with `BiliPlayback.dash`, which is
-        // `BiliDashSource?` — a download always captures
-        // both tracks at download time).  `dash.video` and
-        // `dash.audio` are likewise non-optional
-        // `BiliDashSource.Track` — a video-only source still
-        // carries a zero-bandwidth audio placeholder, so an
-        // Optional binding there is meaningless.  The
-        // on-disk file check is the authoritative "is this
-        // track actually usable" answer — the proxy's
-        // `proxyLocalSegment` would 404 on missing bytes
-        // anyway.
-        let directory = DownloadStore.shared.readyDirectory(for: record.bvid)
-        let fm = FileManager.default
-        func hasBothFiles(_ trackName: String) -> Bool {
-            let initURL = directory.appendingPathComponent("\(trackName).init")
-            let mediaURL = directory.appendingPathComponent("\(trackName).media")
-            return fm.fileExists(atPath: initURL.path) &&
-                   fm.fileExists(atPath: mediaURL.path)
-        }
-        guard hasBothFiles("video") else { return false }
-        if record.dash.audio != nil, !hasBothFiles("audio") {
-            return false
-        }
-        return true
-    }
-
-    func load(repository: PaladalaRepository) async {
+    func load(repository: PaladalaRepository, playbackStore: MiniPlayerStore? = nil) async {
+        guard playback == nil, !Task.isCancelled else { return }
         isLoading = true
         errorMessage = nil
-        // Top-of-funnel signal — fires before the local-first /
-        // offline-fallback early returns so we can later
-        // distinguish "user opened a video we served from cache"
-        // (high conversion, no network) from "user opened a
-        // video that required a live playurl call" (where the
-        // `video_play_error` rate matters).
         Analytics.log("video_open", ["bvid": detail.bvid])
-        // For locally-downloaded videos the playback is
-        // already populated from the `DownloadRecord` and
-        // the detail block already has the metadata we
-        // need.  Skip the network calls so the user can
-        // open the video on airplane mode.
-        if playback?.localContext != nil {
+        // Never substitute a downloaded sibling part sharing the BVID.
+        if let record = DownloadStore.shared.record(for: detail.bvid),
+           detail.cid == 0 || detail.cid == record.cid,
+           let local = DownloadStore.shared.localPlayback(for: record) {
+            playback = local
             isLoading = false
             return
-        }
-        // `.task` on the detail view re-fires when a
-        // `.fullScreenCover` (fullscreen playback) dismisses,
-        // because SwiftUI removes the covered view from the
-        // hierarchy and re-inserts it.  Without this guard the
-        // re-fire refetches playurl, tears the controller down
-        // and rebuilds the whole proxy pipeline — the user sees
-        // the video "restart" every time they leave fullscreen.
-        // Quality switches go through `setQuality`/`setAudioQuality`
-        // and never need this path, and the error-retry button
-        // only exists when playback is nil, so skipping here is
-        // safe.
-        if playback != nil {
-            isLoading = false
-            return
-        }
-        // Offline-first fallback for non-Downloads entry
-        // points.  The Downloads tab is the only navigation
-        // route that constructs this VM with a
-        // `localRecord:` argument — every other entry point
-        // (home feed, search, dynamic feed, today card,
-        // mini-player expand, history, watch later,
-        // favorites, share-sheet intent, Siri intent)
-        // passes only a `BiliVideo`, so `self.playback` is
-        // still nil here and the early-return above does
-        // not fire.  Without this branch the VM tries
-        // `repository.playback(for:)` against Bilibili's
-        // CDN, which fails immediately when the device is
-        // offline even though the bytes are sitting in
-        // `Caches/Paladala/Downloads/ready/{bvid}/`.
-        //
-        // Check the on-disk manifest and prefer the local
-        // copy when it is present and complete.  We
-        // intentionally do not try the online path "just
-        // in case" — local-first is what the user wants
-        // here, and going online would either succeed
-        // slowly or fail with a network error that we'd
-        // then have to recover from anyway.
-        if let record = DownloadStore.shared.record(for: detail.bvid) {
-            if Self.localPlaybackReady(for: record) {
-                let directory = DownloadStore.shared.readyDirectory(for: record.bvid)
-                // Same merged-file lookup as the `init` path
-                // — when the merge has run, the player can
-                // skip the proxy entirely.
-                let merged = DownloadStore.shared.mergedFileURLs(
-                    for: record.bvid
-                )
-                self.playback = BiliPlayback(
-                    dash: record.dash,
-                    fallbackURL: nil,
-                    referer: record.referer,
-                    resumeTime: 0,
-                    localContext: LocalPlaybackContext(
-                        directory: directory,
-                        mergedVideo: merged.video,
-                        mergedAudio: merged.audio
-                    )
-                )
-                diagLog(.playback,
-                        "VideoDetailViewModel.load used local fallback",
-                        details: [
-                            "bvid": detail.bvid,
-                            "isDASH": self.playback?.isDASH ?? false
-                        ])
-                // No comments / AI summary / history fetch —
-                // those all hit the network and would surface
-                // "Could not load public comments." in the UI
-                // without changing what plays.  The view
-                // renders an empty comments section, which is
-                // the right state for offline playback.
-                isLoading = false
-                return
-            }
-            // Manifest says "downloaded" but the on-disk
-            // bytes are gone — most likely iOS evicted the
-            // `Caches/` directory under storage pressure.
-            // The user-visible outcome is the same as the
-            // no-local-record path (online fetch fails
-            // offline), but logging this case lets us
-            // distinguish "user opened a video they never
-            // downloaded" from "user's downloads got
-            // silently wiped by the OS" in the diagnostic
-            // report.  We do NOT log the inverse case
-            // (`record(for:) == nil`) because it is the
-            // common path for every video the user has not
-            // downloaded and would spam the log.
-            diagLog(.playback,
-                    "manifest entry present but on-disk bytes missing",
-                    details: [
-                        "bvid": detail.bvid,
-                        "readyDir": DownloadStore.shared
-                            .readyDirectory(for: record.bvid).lastPathComponent
-                    ])
         }
         do {
-            // Fire the playurl fetch in parallel with the detail
-            // refresh whenever the card already carries a cid —
-            // playurl only needs aid+cid+qn, and waiting for the
-            // detail round-trip first costs a full RTT (~0.3-0.7s)
-            // of startup latency on every open.
-            // Remember the cid playback actually opened with: for a
-            // multi-part video the card carries the requested part's
-            // cid while the refreshed detail resets to the first part
-            // — the history report below must use the opened part.
-            let openedCid = detail.cid
+            // Refresh optional metadata concurrently. The card's part
+            // can play even when the separate detail request fails.
             if detail.cid > 0 {
-                async let playbackResult = repository.playback(
-                    for: detail,
-                    qn: preferredQn,
-                    preferredAudioQuality: preferredAudioQuality
-                )
-                async let detailResult = repository.detail(for: detail)
-                self.playback = try await playbackResult
-                detail = try await detailResult
+                async let refreshed = try? repository.detail(for: detail)
+                try await resolvePlayback(repository: repository, store: playbackStore)
+                let metadata = await refreshed
+                try Task.checkCancellation()
+                if let metadata { detail = metadata }
             } else {
-                detail = try await repository.detail(for: detail)
-                self.playback = try await repository.playback(
-                    for: detail,
-                    qn: preferredQn,
-                    preferredAudioQuality: preferredAudioQuality
-                )
-            }
-            // Seed `resumeTime` from the local progress store
-            // when present.  `repository.playback(...)` already
-            // set the value from `BiliVideo.resumeTime` (the
-            // server-side history hint), but the local store is
-            // more accurate — it tracks every 0.5 s playhead
-            // tick, while the server only sees the report
-            // heartbeats (up to 30 s stale).  We prefer the
-            // local value when it is newer.
-            if let saved = PlayProgressStore.shared.lastProgress(for: detail.bvid),
-               saved.currentTime > self.playback?.resumeTime ?? 0 {
-                self.playback?.resumeTime = saved.currentTime
-            }
-            if let playback = self.playback {
-                LocalHLSProxyServer.shared.prewarmProbes(for: playback)
+                let metadata = try await repository.detail(for: detail)
+                try Task.checkCancellation()
+                detail = metadata
+                try await resolvePlayback(repository: repository, store: playbackStore)
             }
             diagLog(.playback,
                     "VideoDetailViewModel.load succeeded",
@@ -1065,40 +785,20 @@ final class VideoDetailViewModel: ObservableObject {
                         "isDASH": self.playback?.isDASH ?? false,
                         "hasFallback": self.playback?.fallbackURL != nil
                     ])
-            await loadTimedText(repository: repository)
-            // Playback funnel success — emit only when we
-            // actually have a usable `BiliPlayback`. The `qn`
-            // param lets the console slice by quality tier
-            // (e.g. "1080P funnel conversion" vs "480P fallback
-            // funnel").
             Analytics.log("video_play_start", [
                 "bvid": detail.bvid,
                 "qn": preferredQn,
                 "isDASH": self.playback?.isDASH ?? false,
                 "hasFallback": self.playback?.fallbackURL != nil
             ])
-            await loadComments(repository: repository)
-            // Fetch the official AI 视频总结. Runs in parallel with
-            // the comments fetch above via the `await` keyword; both
-            // are dispatched as `Task`s by the surrounding `async
-            // let`. Failures here are silent — the section simply
-            // does not render.
+            // Neither section should wait for subtitles, danmaku or the AI summary.
+            async let captions: Void = loadTimedText(repository: repository)
+            async let discussion: Void = loadComments(repository: repository)
+            async let recommendations: Void = loadRelatedVideos(repository: repository)
             await loadAISummary(repository: repository)
-
-            // YouTube-style "next up" rail. Power the
-            // auto-play-next queue + the related-videos row at
-            // the bottom of the page. Runs after the playback
-            // block so the playerr can already start streaming
-            // while the rail fetches. Failures are silent —
-            // empty rail hides the section entirely.
-            await loadRelatedVideos(repository: repository)
-
-            // Start of playback: report progress=0 to mark it in the history list.
-            // The periodic 30s heartbeat is handled by WatchSession in the View layer.
-            Task {
-                try? await repository.reportHistory(for: detail, cid: openedCid > 0 ? openedCid : detail.cid, progress: 0)
-            }
+            _ = await (captions, discussion, recommendations)
         } catch let error as BilibiliAPIError {
+            guard !Task.isCancelled else { return }
             // Funnel drop — record the failure to Crashlytics
             // before the per-case `errorMessage` assignment so
             // the breadcrumb still correlates against the
@@ -1148,8 +848,10 @@ final class VideoDetailViewModel: ObservableObject {
                         "bvid": detail.bvid,
                         "cid": detail.cid
                     ])
+            isLoading = false
             await loadComments(repository: repository)
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             Analytics.recordError(error, context: "video_load")
             Analytics.log("video_play_error", [
                 "bvid": detail.bvid,
@@ -1164,14 +866,27 @@ final class VideoDetailViewModel: ObservableObject {
                         "bvid": detail.bvid,
                         "cid": detail.cid
                     ])
+            isLoading = false
             await loadComments(repository: repository)
         }
-        isLoading = false
     }
 
-    func teardown() {
-        // All player-related teardown is now handled by the PlayerView itself
-        // or through the playback object lifecycle.
+    private func resolvePlayback(repository: PaladalaRepository, store: MiniPlayerStore?) async throws {
+        let video = playbackVideo
+        if let continuing = store?.continuingPlayback(for: video) {
+            playback = continuing
+            isLoading = false
+            return
+        }
+        var source = try await repository.playback(
+            for: video, qn: preferredQn, preferredAudioQuality: preferredAudioQuality
+        )
+        try Task.checkCancellation()
+        if let saved = PlayProgressStore.shared.lastProgress(for: video.bvid) {
+            source.resumeTime = max(source.resumeTime, saved.currentTime)
+        }
+        playback = source
+        isLoading = false
     }
 
     /// Exposed so the COMMENTS error banner can wire its
@@ -1287,28 +1002,18 @@ final class VideoDetailViewModel: ObservableObject {
         }
     }
 
-    /// YouTube-style "next up" rail. Populates
-    /// `relatedVideos` with up to ~40 entries from
-    /// `/x/web-interface/archive/related`. Empty array on
-    /// failure — the view hides the rail entirely in that
-    /// case rather than surfacing an error.
-    ///
-    /// Re-fetched every time the user navigates to a fresh
-    /// `bvid` (the VM is recreated per push), so we don't
-    /// cache across videos.
     func loadRelatedVideos(repository: PaladalaRepository) async {
-        guard !detail.bvid.isEmpty else { return }
+        guard !detail.bvid.isEmpty, !relatedVideosLoading, !Task.isCancelled else { return }
+        relatedVideosLoading = true
+        defer { relatedVideosLoading = false }
         do {
             let related = try await repository.relatedVideos(bvid: detail.bvid)
-            // Drop the current video if Bilibili included it in
-            // the recommendation (it happens — the upstream
-            // sometimes returns the same bvid as row 0).
-            relatedVideos = related.filter { $0.bvid != detail.bvid }
+            try Task.checkCancellation()
+            var seen: Set<String> = [detail.id]
+            relatedVideos = related.filter { seen.insert($0.id).inserted }
+            resetNextUpCursor()
         } catch {
-            // Silent — the view hides the rail when the array
-            // is empty. Logging every recommendation failure
-            // would spam the diagnostic log during normal
-            // flaky-network sessions.
+            // Preserve a usable queue during a failed reload. An empty section offers retry.
         }
     }
 
@@ -1433,7 +1138,7 @@ final class VideoDetailViewModel: ObservableObject {
         Haptics.selection()
         do {
             let newPlayback = try await repository.playback(
-                for: detail,
+                for: playbackVideo,
                 qn: qn,
                 preferredAudioQuality: preferredAudioQuality
             )
@@ -1508,7 +1213,7 @@ final class VideoDetailViewModel: ObservableObject {
         Haptics.selection()
         do {
             let newPlayback = try await repository.playback(
-                for: detail,
+                for: playbackVideo,
                 qn: preferredQn,
                 preferredAudioQuality: audioQuality
             )

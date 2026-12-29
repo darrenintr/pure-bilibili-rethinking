@@ -78,44 +78,19 @@ final class NetworkMonitor: ObservableObject {
     }
 }
 
-/// Slim offline banner shown at the top of `RootView` when the
-/// `NetworkMonitor` reports `isOnline == false`. The opaque signal-pink
-/// strip remains readable above every screen without a blur pass. The
-/// banner is for *display only* — tapping it is a no-op
-/// for now; the user can pull-to-refresh on the feed tabs to retry.
+/// A non-interactive status pill that floats above the current tab.
 struct OfflineBanner: View {
     @EnvironmentObject private var monitor: NetworkMonitor
 
     var body: some View {
         if !monitor.isOnline {
-            HStack(spacing: 8) {
-                Image(systemName: "wifi.slash")
-                Text("當前離線 · 顯示快取內容")
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-            .foregroundStyle(PaladalaTheme.ink)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(PaladalaTheme.biliPink)
-            .overlay {
-                Rectangle()
-                    .strokeBorder(
-                        PaladalaTheme.ink,
-                        lineWidth: PaladalaTheme.borderWidth
-                    )
-            }
-            .background {
-                Rectangle()
-                    .fill(PaladalaTheme.ink)
-                    .offset(
-                        x: PaladalaTheme.hardShadowOffset,
-                        y: PaladalaTheme.hardShadowOffset
-                    )
-            }
-            .padding(.top, 8)
-            .transition(.move(edge: .top).combined(with: .opacity))
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("當前離線,顯示快取內容")
+            Label("目前離線，顯示快取內容", systemImage: "wifi.slash")
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, PaladalaTheme.Spacing.l)
+                .padding(.vertical, PaladalaTheme.Spacing.m)
+                .paladalaGlassSurface(in: Capsule())
+                .padding(.top, PaladalaTheme.Spacing.s)
+                .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 }

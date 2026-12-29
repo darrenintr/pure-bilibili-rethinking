@@ -172,37 +172,31 @@ struct LogViewerView: View {
 
     private var filterChipsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(DiagnosticLogger.Category.allCases, id: \.self) { cat in
-                    let isOn = enabledCategories.contains(cat)
-                    Button {
-                        if isOn {
-                            enabledCategories.remove(cat)
-                        } else {
-                            enabledCategories.insert(cat)
+            PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: 4) {
+                HStack(spacing: 6) {
+                    ForEach(DiagnosticLogger.Category.allCases, id: \.self) { cat in
+                        let isOn = enabledCategories.contains(cat)
+                        Button {
+                            if isOn {
+                                enabledCategories.remove(cat)
+                            } else {
+                                enabledCategories.insert(cat)
+                            }
+                        } label: {
+                            Text(cat.rawValue)
+                                .paladalaSelectionChip(
+                                    isSelected: isOn,
+                                    design: .liquidGlass
+                                )
                         }
-                    } label: {
-                        Text(cat.rawValue)
-                            .font(PaladalaTheme.FontRole.labelMono)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .paladalaSelectionChip(
-                                isSelected: isOn,
-                                design: .liquidGlass
-                            )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
-        .background(PaladalaTheme.paper)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(PaladalaTheme.ink)
-                .frame(height: PaladalaTheme.borderWidth)
-        }
+        .background(PaladalaTheme.canvas)
     }
 
     private var filtered: [DiagnosticLogger.Event] {

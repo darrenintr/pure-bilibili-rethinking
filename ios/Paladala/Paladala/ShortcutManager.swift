@@ -162,7 +162,7 @@ struct ShortcutInstallPromptView: View {
                 .padding(.top, PaladalaTheme.Spacing.l)
 
             Text("安裝更新快捷指令")
-                .font(.system(size: 24, weight: .black, design: .monospaced))
+                .font(.title2.bold())
                 .foregroundStyle(PaladalaTheme.ink)
 
             Text("一次設定，永久使用")
@@ -177,7 +177,7 @@ struct ShortcutInstallPromptView: View {
             // Section header
             HStack {
                 Text("操作步驟")
-                    .font(.system(size: 11, weight: .black, design: .monospaced))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PaladalaTheme.mutedInk)
                     .textCase(.uppercase)
                 Spacer()
@@ -194,7 +194,6 @@ struct ShortcutInstallPromptView: View {
                 )
 
                 Divider()
-                    .background(PaladalaTheme.ink)
 
                 instructionStep(
                     number: "2",
@@ -203,7 +202,6 @@ struct ShortcutInstallPromptView: View {
                 )
 
                 Divider()
-                    .background(PaladalaTheme.ink)
 
                 instructionStep(
                     number: "3",
@@ -212,20 +210,11 @@ struct ShortcutInstallPromptView: View {
                 )
             }
             .padding(PaladalaTheme.Spacing.l)
-            .background(PaladalaTheme.paper)
-            .overlay {
-                Rectangle()
-                    .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-            }
-            .background {
-                Rectangle()
-                    .fill(PaladalaTheme.ink)
-                    .offset(x: PaladalaTheme.hardShadowOffset, y: PaladalaTheme.hardShadowOffset)
-            }
+            .paladalaCardSurface(.liquidGlass)
 
             // Footer note
             Text("安裝後，每次檢查更新時會自動呼叫快捷指令完成下載和安裝，無需手動操作。")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .font(.footnote)
                 .foregroundStyle(PaladalaTheme.mutedInk)
                 .padding(.horizontal, PaladalaTheme.Spacing.l)
                 .padding(.top, PaladalaTheme.Spacing.s)
@@ -235,85 +224,47 @@ struct ShortcutInstallPromptView: View {
     private func instructionStep(number: String, title: String, description: String) -> some View {
         HStack(alignment: .top, spacing: PaladalaTheme.Spacing.m) {
             Text(number)
-                .font(.system(size: 18, weight: .black, design: .monospaced))
-                .foregroundStyle(PaladalaTheme.paper)
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(.tint)
                 .frame(width: 32, height: 32)
-                .background(PaladalaTheme.biliPink)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                }
+                .background(Color.accentColor.opacity(0.12), in: Circle())
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.system(size: 15, weight: .bold, design: .default))
+                    .font(.headline)
                     .foregroundStyle(PaladalaTheme.ink)
 
                 Text(description)
-                    .font(.system(size: 12, weight: .medium, design: .default))
+                    .font(.subheadline)
                     .foregroundStyle(PaladalaTheme.mutedInk)
             }
         }
     }
 
     private var actionButtons: some View {
-        VStack(spacing: PaladalaTheme.Spacing.m) {
-            // Primary: open Shortcuts app to install
-            Button {
-                shortcutManager.openShortcutsApp()
-            } label: {
-                HStack(spacing: PaladalaTheme.Spacing.s) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 16, weight: .bold))
-                    Text("下載快捷指令")
-                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+        PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: 4) {
+            VStack(spacing: PaladalaTheme.Spacing.m) {
+                Button {
+                    shortcutManager.openShortcutsApp()
+                } label: {
+                    Label("下載快捷指令", systemImage: "arrow.down.circle.fill")
+                        .frame(maxWidth: .infinity)
                 }
-                .foregroundStyle(PaladalaTheme.ink)
-                .padding(.vertical, 14)
-                .frame(maxWidth: .infinity)
-                .background(PaladalaTheme.biliPink)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                }
-                .background {
-                    Rectangle()
-                        .fill(PaladalaTheme.ink)
-                        .offset(x: 4, y: 4)
-                }
-            }
-            .buttonStyle(.plain)
+                .paladalaButton(prominent: true)
 
-            // Secondary: mark as installed
-            Button {
-                shortcutManager.markShortcutInstalled()
-                dismiss()
-            } label: {
-                HStack(spacing: PaladalaTheme.Spacing.s) {
-                    Image(systemName: "checkmark.circle")
-                        .font(.system(size: 16, weight: .bold))
-                    Text("我已安裝")
-                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                Button {
+                    shortcutManager.markShortcutInstalled()
+                    dismiss()
+                } label: {
+                    Label("我已安裝", systemImage: "checkmark.circle")
+                        .frame(maxWidth: .infinity)
                 }
-                .foregroundStyle(PaladalaTheme.ink)
-                .padding(.vertical, 14)
-                .frame(maxWidth: .infinity)
-                .background(PaladalaTheme.paper)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-                }
-            }
-            .buttonStyle(.plain)
+                .paladalaButton()
 
-            // Tertiary: skip for now
-            Button {
-                dismiss()
-            } label: {
-                Text("暫時跳過")
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(PaladalaTheme.mutedInk)
+                Button("暫時跳過") { dismiss() }
+                    .foregroundStyle(.secondary)
             }
+            .controlSize(.large)
         }
         .padding(.top, PaladalaTheme.Spacing.m)
     }

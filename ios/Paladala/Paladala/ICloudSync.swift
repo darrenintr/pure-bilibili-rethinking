@@ -32,6 +32,7 @@ final class ICloudSync: ObservableObject {
     static let mirroredKeys: [String] = [
         "paladala.themeMode",
         "paladala.materialDesign",
+        GlassStyle.storageKey,
         "paladala.designVariant",
         "paladala.danmakuEnabled",
         "paladala.backgroundAudio"
@@ -149,6 +150,7 @@ final class ICloudSync: ObservableObject {
         // the App Group suite) because these are
         // per-device preferences, not library state.
         let changedKeys = (note.userInfo?[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String]) ?? []
+        guard UserDefaults.standard.bool(forKey: Self.enableKey) else { return }
         for key in changedKeys where Self.mirroredKeys.contains(key) {
             if let value = store.object(forKey: key) {
                 UserDefaults.standard.set(value, forKey: key)

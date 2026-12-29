@@ -6,6 +6,8 @@ struct ReplyListView: View {
     let repository: PaladalaRepository
 
     @StateObject private var model: ReplyListViewModel
+    @State private var newReplyText = ""
+    @State private var isSubmitting = false
 
     init(video: BiliVideo, rootComment: BiliComment, repository: PaladalaRepository) {
         self.video = video
@@ -15,69 +17,55 @@ struct ReplyListView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    // Root comment as a header
-                    VStack(alignment: .leading, spacing: 12) {
-                        CommentHeader(comment: rootComment)
-                            .environmentObject(model)
-                            .environmentObject(repository)
-                        Divider()
-                        Text("全部回覆 (\(model.totalCount))")
-                            .font(PaladalaTheme.FontRole.sectionHeader)
-                            .foregroundStyle(PaladalaTheme.ink)
-                            .textCase(.uppercase)
-                            .padding(.top, 4)
-                    }
-                    .padding(16)
-                    .background(PaladalaTheme.paper)
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(PaladalaTheme.ink)
-                            .frame(height: PaladalaTheme.borderWidth)
-                    }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m) {
+                commentCard(rootComment)
 
-                    // Replies list
-                    LazyVStack(spacing: 0) {
-                        if model.isLoading && model.replies.isEmpty {
-                            ProgressView()
-                                .padding()
-                        } else if model.replies.isEmpty {
-                            ContentUnavailableView(
-                                L10n.replies.empty,
-                                systemImage: "bubble.left",
-                                description: Text(L10n.replies.emptyHint)
-                            )
-                            .padding(.vertical, 24)
-                        } else {
-                            ForEach(Array(model.replies.enumerated()), id: \.element.id) { index, reply in
-                                ReplyItemRow(comment: reply, repository: repository, model: model)
-                                    .onAppear {
-                                        if index >= max(0, model.replies.count - 5) {
-                                            Task { await model.loadMore(repository: repository) }
-                                        }
-                                    }
-                                Divider()
-                                    .padding(.leading, 62)
+                Text("全部回覆 (\(model.totalCount))")
+                    .font(PaladalaTheme.FontRole.sectionHeader)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.top, PaladalaTheme.Spacing.s)
+
+                if let error = model.errorMessage {
+                    ErrorBanner(message: error)
+                }
+
+                if model.isLoading && model.replies.isEmpty {
+                    ProgressView("載入回覆…")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, PaladalaTheme.Spacing.section)
+                } else if model.replies.isEmpty && model.errorMessage == nil {
+                    ContentUnavailableView(
+                        L10n.replies.empty,
+                        systemImage: "bubble.left",
+                        description: Text(L10n.replies.emptyHint)
+                    )
+                } else {
+                    ForEach(model.replies) { reply in
+                        commentCard(reply)
+                            .onAppear {
+                                if model.replies.isNearEnd(reply, within: 5) {
+                                    Task { await model.loadMore(repository: repository) }
+                                }
                             }
-                        }
-
-                        if model.isLoadingMore {
-                            ProgressView()
-                                .padding()
-                        }
                     }
-                    .background(PaladalaTheme.paper)
+                }
+
+                if model.isLoadingMore {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, PaladalaTheme.Spacing.section)
                 }
             }
-            
-            commentInputField
-                .padding()
-                .background(PaladalaTheme.paper)
-                .overlay(Divider(), alignment: .top)
+            .paladalaGlassGroup()
+            .padding(PaladalaTheme.Spacing.content)
         }
-        .background(PaladalaTheme.canvas)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            replyComposer
+                .padding(.horizontal, PaladalaTheme.Spacing.content)
+                .padding(.vertical, PaladalaTheme.Spacing.s)
+        }
+        .paladalaBackdrop()
         .navigationTitle("回覆詳情")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -85,24 +73,27 @@ struct ReplyListView: View {
         }
     }
 
-    @State private var newReplyText = ""
-    @State private var isSubmitting = false
+    private func commentCard(_ comment: BiliComment) -> some View {
+        DiscussionCommentCard(comment: comment, openReplies: nil, like: {
+            Haptics.tap()
+            Task {
+                await model.performCommentAction(repository: repository, rpid: comment.id, actionType: "like")
+            }
+        }) {
+            EmptyView()
+        }
+    }
 
-    private var commentInputField: some View {
-        HStack(spacing: 12) {
-            TextField("發表你的回覆…", text: $newReplyText)
+    private var replyComposer: some View {
+        HStack(alignment: .bottom, spacing: PaladalaTheme.Spacing.s) {
+            TextField("發表你的回覆…", text: $newReplyText, axis: .vertical)
                 .font(PaladalaTheme.FontRole.bodySmall)
                 .textFieldStyle(.plain)
-                .padding(.horizontal, 12)
+                .lineLimit(1...4)
+                .padding(.horizontal, PaladalaTheme.Spacing.content)
+                .padding(.vertical, PaladalaTheme.Spacing.s)
                 .frame(minHeight: 44)
-                .background(PaladalaTheme.paper)
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .paladalaGlassSurface(in: Capsule())
                 .disabled(isSubmitting)
 
             Button {
@@ -110,128 +101,95 @@ struct ReplyListView: View {
                 Task {
                     if await model.submitReply(repository: repository, message: newReplyText) {
                         newReplyText = ""
+                        Haptics.success()
+                    } else {
+                        Haptics.error()
                     }
                     isSubmitting = false
                 }
             } label: {
-                if isSubmitting {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Text("回覆")
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .foregroundStyle(PaladalaTheme.ink)
+                Group {
+                    if isSubmitting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.body.weight(.semibold))
+                    }
                 }
+                .frame(minWidth: 28, minHeight: 32)
             }
-            .frame(minWidth: 52, minHeight: 44)
-            .background(PaladalaTheme.biliPink)
-            .overlay {
-                Rectangle()
-                    .strokeBorder(
-                        PaladalaTheme.ink,
-                        lineWidth: PaladalaTheme.borderWidth
-                    )
-            }
-            .buttonStyle(PaladalaPressBounceButtonStyle())
-            .disabled(newReplyText.isEmpty || isSubmitting)
+            .paladalaButton(prominent: true)
+            .accessibilityLabel(isSubmitting ? "正在送出回覆" : "送出回覆")
+            .disabled(newReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmitting)
         }
+        .paladalaGlassGroup()
     }
 }
 
-private struct CommentHeader: View {
+/// Shared comment card for the video discussion and full reply thread.
+struct DiscussionCommentCard<Preview: View>: View {
     let comment: BiliComment
-    @EnvironmentObject var model: ReplyListViewModel
-    @EnvironmentObject var repository: PaladalaRepository
+    let openReplies: (() -> Void)?
+    let like: () -> Void
+    @ViewBuilder let preview: () -> Preview
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            AvatarImage(url: comment.avatarURL)
-                .frame(width: 44, height: 44)
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+            HStack(spacing: PaladalaTheme.Spacing.s) {
+                ResilientImage(url: comment.avatarURL, maximumPixelSize: 144)
+                    .frame(width: 36, height: 36)
+                    .clipShape(Circle())
+                    .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
+                HStack(spacing: PaladalaTheme.Spacing.xs) {
                     Text(comment.authorName)
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .foregroundStyle(
-                            vipBadgeNicknameColor(for: comment.vipBadge)
-                                ?? PaladalaTheme.ink
-                        )
-                        .textCase(.uppercase)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                     if let badge = comment.vipBadge, badge.isActive {
                         VipBadgeView(badge: badge, size: .small)
                     }
-                    Spacer()
-                    Button {
-                        Task { await model.performCommentAction(repository: repository, rpid: comment.id, actionType: "like") }
-                    } label: {
-                        Label(comment.likeCount.compactCount, systemImage: "hand.thumbsup")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
                 }
-                Text(comment.message)
-                    .font(PaladalaTheme.FontRole.body)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button(action: like) {
+                    Label(comment.likeCount.compactCount, systemImage: "hand.thumbsup")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PaladalaPressBounceButtonStyle())
+                .accessibilityLabel("讚好")
+                .accessibilityValue(Text(comment.likeCount.formatted()))
+            }
+
+            if let openReplies {
+                Button(action: openReplies) {
+                    messageContent
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                messageContent
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(PaladalaTheme.Spacing.m)
+        .paladalaCardSurface(.liquidGlass)
+        .accessibilityElement(children: .contain)
     }
-}
 
-private struct ReplyItemRow: View {
-    let comment: BiliComment
-    let repository: PaladalaRepository
-    let model: ReplyListViewModel
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            AvatarImage(url: comment.avatarURL)
-                .frame(width: 34, height: 34)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(comment.authorName)
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .foregroundStyle(
-                            vipBadgeNicknameColor(for: comment.vipBadge)
-                                ?? PaladalaTheme.ink
-                        )
-                    if let badge = comment.vipBadge, badge.isActive {
-                        VipBadgeView(badge: badge, size: .small)
-                    }
-                    Spacer()
-                    Button {
-                        Task { await model.performCommentAction(repository: repository, rpid: comment.id, actionType: "like") }
-                    } label: {
-                        Label(comment.likeCount.compactCount, systemImage: "hand.thumbsup")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                Text(comment.message)
-                    .font(PaladalaTheme.FontRole.bodySmall)
-                    .foregroundStyle(PaladalaTheme.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    private var messageContent: some View {
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m) {
+            Text(comment.message)
+                .font(PaladalaTheme.FontRole.bodySmall)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+            preview()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-}
-
-private struct AvatarImage: View {
-    let url: URL?
-
-    var body: some View {
-        ResilientImage(url: url, maximumPixelSize: 160)
-            .clipShape(Rectangle())
-            .overlay {
-                Rectangle()
-                    .strokeBorder(
-                        PaladalaTheme.ink,
-                        lineWidth: PaladalaTheme.borderWidth
-                    )
-            }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

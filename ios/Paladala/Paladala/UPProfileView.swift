@@ -215,7 +215,7 @@ struct UPProfileView: View {
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var authStore: AuthStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("paladala.upProfileTab") private var storedTab: UPProfileTab = .posts
     @State private var canAutoLoadMorePosts = true
 
@@ -225,14 +225,11 @@ struct UPProfileView: View {
         _model = StateObject(wrappedValue: UPProfileViewModel(mid: mid))
     }
 
-    /// The currently-selected sub-tab. We resolve through the
-    /// `binding(...)` helper so the segmented picker and the
-    /// scroll body agree on which section renders.
     private var selectedTab: UPProfileTab { storedTab }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.section) {
                 header
                 statsRow
                 tabPicker
@@ -252,8 +249,9 @@ struct UPProfileView: View {
                 .id(selectedTab)
                 .transition(sectionTransition)
             }
-            .padding(16)
+            .padding(PaladalaTheme.Spacing.content)
         }
+        .background(PaladalaTheme.pageBackground)
         .navigationTitle(model.card?.name ?? "UP 主")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
@@ -331,54 +329,40 @@ struct UPProfileView: View {
     @ViewBuilder
     private var header: some View {
         if let card = model.card {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top, spacing: 14) {
-                    avatar(for: card)
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(card.name)
-                                .font(PaladalaTheme.FontRole.headline)
-                                .foregroundStyle(
-                                    vipBadgeNicknameColor(for: card.vipBadge)
-                                        ?? PaladalaTheme.ink
-                                )
-                                .textCase(.uppercase)
-                            if let badge = card.vipBadge, badge.isActive {
-                                VipBadgeView(badge: badge, size: .standard)
-                            } else if card.vipType > 0 {
-                                // Legacy fallback — older persisted
-                                // `BiliUserCard`s without a decoded
-                                // `vipBadge` still render a chip
-                                // via the cheap `vipType > 0` test
-                                // the previous layout used.
-                                Image(systemName: "crown.fill")
-                                    .foregroundStyle(PaladalaTheme.biliPink)
-                                    .accessibilityLabel("大會員")
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: PaladalaTheme.Spacing.m))
+                : AnyLayout(HStackLayout(alignment: .top, spacing: PaladalaTheme.Spacing.m))
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m) {
+                layout {
+                    HStack(alignment: .top, spacing: PaladalaTheme.Spacing.m) {
+                        avatar(for: card)
+                        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
+                            HStack(spacing: PaladalaTheme.Spacing.xs) {
+                                Text(card.name)
+                                    .font(PaladalaTheme.FontRole.headline)
+                                    .foregroundStyle(vipBadgeNicknameColor(for: card.vipBadge) ?? Color.primary)
+                                if let badge = card.vipBadge, badge.isActive {
+                                    VipBadgeView(badge: badge, size: .standard)
+                                } else if card.vipType > 0 {
+                                    Image(systemName: "crown.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                        .accessibilityLabel("大會員")
+                                }
+                            }
+                            Text("UID: \(card.mid)")
+                                .font(PaladalaTheme.FontRole.labelMono)
+                                .foregroundStyle(.secondary)
+                            if card.level > 0 {
+                                Text("LV\(card.level)")
+                                    .font(PaladalaTheme.FontRole.labelMono)
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.horizontal, PaladalaTheme.Spacing.s)
+                                    .padding(.vertical, PaladalaTheme.Spacing.xs)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
                             }
                         }
-                        Text("UID: \(card.mid)")
-                            .font(PaladalaTheme.FontRole.labelMono)
-                            .foregroundStyle(PaladalaTheme.mutedInk)
-                        if card.level > 0 {
-                            // Render the level as a small capsule so
-                            // it's easy to scan. Bilibili's level is
-                            // 0-6; we map it to LV1..LV6 verbatim.
-                            Text("LV\(card.level)")
-                                .font(PaladalaTheme.FontRole.labelMono)
-                                .foregroundStyle(PaladalaTheme.ink)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(PaladalaTheme.biliPink)
-                                .overlay {
-                                    Rectangle()
-                                        .strokeBorder(
-                                            PaladalaTheme.ink,
-                                            lineWidth: PaladalaTheme.hairlineWidth
-                                        )
-                                }
-                        }
                     }
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     followButton
                 }
                 if !card.sign.isEmpty {
@@ -386,52 +370,50 @@ struct UPProfileView: View {
                         .font(PaladalaTheme.FontRole.bodySmall)
                         .foregroundStyle(PaladalaTheme.mutedInk)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 4)
+                        .padding(.top, PaladalaTheme.Spacing.xs)
                 }
             }
-            .padding(14)
-            .paladalaCardSurface(materialDesign)
+            .padding(PaladalaTheme.Spacing.content)
+            .paladalaCardSurface(.liquidGlass)
         } else if model.isLoading {
-            HStack(spacing: 14) {
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+            HStack(spacing: PaladalaTheme.Spacing.m) {
+                Circle()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(width: 64, height: 64)
-                VStack(alignment: .leading, spacing: 8) {
-                    Rectangle()
-                        .fill(PaladalaTheme.coolGray)
+                VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+                    Capsule()
+                        .fill(PaladalaTheme.SemanticColor.surface)
                         .frame(width: 120, height: 16)
-                    Rectangle()
-                        .fill(PaladalaTheme.coolGray)
+                    Capsule()
+                        .fill(PaladalaTheme.SemanticColor.surface)
                         .frame(width: 80, height: 12)
                 }
                 Spacer()
             }
             .paladalaShimmer()
-            .padding(14)
-            .paladalaCardSurface(materialDesign)
+            .padding(PaladalaTheme.Spacing.content)
+            .paladalaCardSurface(.liquidGlass)
+            .accessibilityHidden(true)
         } else if let error = model.errorMessage {
             // The card fetch failed but the videos might still
             // load. Show a small inline banner rather than
             // swallowing the error.
             Text(error)
-                .font(.subheadline)
-                .foregroundStyle(PaladalaTheme.biliPink)
-                .padding(14)
-                .paladalaCardSurface(materialDesign)
+                .font(PaladalaTheme.FontRole.bodySmall)
+                .foregroundStyle(PaladalaTheme.SemanticColor.error)
+                .padding(PaladalaTheme.Spacing.content)
+                .paladalaCardSurface(.liquidGlass)
         }
         // Toast for follow success / failure. Renders as a
         // small floating label below the header; clears
         // itself after 1.6s via a Task spawned by the model.
         if let toast = model.relationToast {
             Text(toast)
-                .font(PaladalaTheme.FontRole.labelMono)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.black.opacity(0.84))
-                .overlay {
-                    Rectangle().strokeBorder(.white, lineWidth: 1)
-                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, PaladalaTheme.Spacing.m)
+                .padding(.vertical, PaladalaTheme.Spacing.s)
+                .background(PaladalaTheme.SemanticColor.card, in: Capsule())
                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 .task(id: toast) {
                     try? await Task.sleep(nanoseconds: 1_600_000_000)
@@ -449,30 +431,18 @@ struct UPProfileView: View {
         if let url = card.faceURL {
             ResilientImage(url: url, maximumPixelSize: 192)
                 .frame(width: 64, height: 64)
-                .clipShape(Rectangle())
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .clipShape(Circle())
+                .accessibilityHidden(true)
         } else {
-            Rectangle()
-                .fill(PaladalaTheme.biliPink)
+            Circle()
+                .fill(Color.accentColor.opacity(0.14))
                 .frame(width: 64, height: 64)
                 .overlay(
                     Image(systemName: "person.fill")
                         .font(.title)
-                        .foregroundStyle(PaladalaTheme.ink)
+                        .foregroundStyle(Color.accentColor)
                 )
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .accessibilityHidden(true)
         }
     }
 
@@ -513,36 +483,14 @@ struct UPProfileView: View {
             }
             Task { await model.toggleFollow(repository: repository) }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.caption.weight(.bold))
-                Text(title)
-                    .font(PaladalaTheme.FontRole.labelMono)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .foregroundStyle(
-                isBlocked
-                    ? PaladalaTheme.mutedInk
-                    : PaladalaTheme.ink
-            )
-            .background {
-                Rectangle()
-                    .fill(
-                        isBlocked
-                            ? PaladalaTheme.coolGray
-                            : (isFollowing ? PaladalaTheme.paper : PaladalaTheme.biliPink)
-                    )
-            }
-            .overlay {
-                Rectangle()
-                    .strokeBorder(
-                        PaladalaTheme.ink,
-                        lineWidth: PaladalaTheme.borderWidth
-                    )
-            }
+            Label(title, systemImage: symbol)
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 32)
+                .fixedSize(horizontal: true, vertical: false)
         }
-        .buttonStyle(PaladalaPressBounceButtonStyle())
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .tint(isFollowing ? Color.secondary : Color.accentColor)
         .disabled(model.isModifyingRelation || isBlocked)
         .opacity(model.isModifyingRelation ? 0.55 : 1.0)
         .animation(.easeInOut(duration: 0.18), value: model.relation)
@@ -555,7 +503,10 @@ struct UPProfileView: View {
     /// 动态 is interactive and switches to the `.dynamics`
     /// sub-tab so the count and content live next to each other.
     private var statsRow: some View {
-        HStack(spacing: 8) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: PaladalaTheme.Spacing.s))
+            : AnyLayout(HStackLayout(spacing: PaladalaTheme.Spacing.s))
+        return layout {
             statPill(
                 label: "粉絲",
                 value: model.followerCount,
@@ -576,8 +527,8 @@ struct UPProfileView: View {
                 action: { switchTab(.dynamics) }
             )
         }
-        .padding(14)
-        .paladalaCardSurface(materialDesign)
+        .padding(PaladalaTheme.Spacing.s)
+        .paladalaCardSurface(.liquidGlass)
     }
 
     private func statPill(
@@ -587,11 +538,12 @@ struct UPProfileView: View {
         interactive: Bool,
         action: (() -> Void)? = nil
     ) -> some View {
-        let content = HStack(spacing: 8) {
+        let content = HStack(spacing: PaladalaTheme.Spacing.s) {
             Image(systemName: systemImage)
-                .font(.caption.weight(.black))
-                .foregroundStyle(PaladalaTheme.ink)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
                 .frame(width: 18, height: 18)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(value)
                     .font(PaladalaTheme.FontRole.cardTitle)
@@ -607,16 +559,12 @@ struct UPProfileView: View {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(PaladalaTheme.Spacing.s)
         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-        .background(PaladalaTheme.coolGray)
-        .overlay {
-            Rectangle()
-                .strokeBorder(PaladalaTheme.glassStroke, lineWidth: 0.5)
-        }
+        .background(PaladalaTheme.SemanticColor.surface, in: .rect(cornerRadius: PaladalaTheme.Spacing.s))
         // Tappable pills wrap in a Button so the user gets a
         // built-in hit target + accessibility affordance;
         // non-interactive pills render as plain VStack to
@@ -660,22 +608,25 @@ struct UPProfileView: View {
     // MARK: - Tab picker
 
     private var tabPicker: some View {
-        HStack(spacing: 8) {
-            ForEach(UPProfileTab.allCases) { tab in
-                Button {
-                    switchTab(tab)
-                } label: {
-                    Text(tab.title)
-                        .font(PaladalaTheme.FontRole.labelMono)
-                        .frame(maxWidth: .infinity, minHeight: 42)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: PaladalaTheme.Spacing.s))
+            : AnyLayout(HStackLayout(spacing: PaladalaTheme.Spacing.s))
+        return PaladalaGlassContainer(materialDesign: .liquidGlass, spacing: PaladalaTheme.Spacing.xs) {
+            layout {
+                ForEach(UPProfileTab.allCases) { tab in
+                    Button {
+                        switchTab(tab)
+                    } label: {
+                        Text(tab.title)
+                            .frame(maxWidth: .infinity, minHeight: 30)
+                            .paladalaSelectionChip(isSelected: selectedTab == tab, design: .liquidGlass)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedTab == tab ? [.isSelected] : [])
                 }
-                .buttonStyle(.plain)
-                .paladalaSelectionChip(
-                    isSelected: storedTab == tab,
-                    design: materialDesign
-                )
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("UP 主頁分頁")
     }
 
@@ -683,11 +634,11 @@ struct UPProfileView: View {
 
     @ViewBuilder
     private var postsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
             HStack {
                 Text("投稿")
                     .font(PaladalaTheme.FontRole.sectionHeader)
-                    .textCase(.uppercase)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if model.isLoadingMore {
                     ProgressView().controlSize(.small)
@@ -708,22 +659,22 @@ struct UPProfileView: View {
                 .frame(maxWidth: .infinity, minHeight: 150)
             } else {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(model.videos.enumerated()), id: \.element.id) { index, video in
+                    ForEach(model.videos) { video in
                         NavigationLink(value: video) {
                             UPVideoListRow(video: video)
                         }
                         .buttonStyle(PaladalaPressBounceButtonStyle())
                         if video.id != model.videos.last?.id {
                             Divider()
-                                .padding(.leading, UPVideoListRow.thumbnailWidth + 12)
+                                .padding(.leading, UPVideoListRow.thumbnailWidth + PaladalaTheme.Spacing.m)
                         }
                     }
                 }
                 postsLoadMoreFooter
             }
         }
-        .padding(14)
-        .paladalaCardSurface(materialDesign)
+        .padding(PaladalaTheme.Spacing.content)
+        .paladalaCardSurface(.liquidGlass)
     }
 
     @ViewBuilder
@@ -745,7 +696,7 @@ struct UPProfileView: View {
                 Label("載入更多影片", systemImage: "arrow.down.circle")
                     .font(.caption.weight(.semibold))
             }
-            .buttonStyle(PaladalaGlassButtonStyle(materialDesign: materialDesign))
+            .buttonStyle(.bordered)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
             .onAppear {
@@ -766,34 +717,35 @@ struct UPProfileView: View {
     }
 
     private var rowSkeleton: some View {
-        HStack(spacing: 12) {
-            Rectangle()
-                .fill(PaladalaTheme.coolGray)
+        HStack(spacing: PaladalaTheme.Spacing.m) {
+            RoundedRectangle(cornerRadius: PaladalaTheme.Spacing.s)
+                .fill(PaladalaTheme.SemanticColor.surface)
                 .frame(width: 112, height: 70)
             VStack(alignment: .leading, spacing: 6) {
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(height: 12)
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(width: 180, height: 12)
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(width: 90, height: 10)
             }
         }
         .paladalaShimmer()
+        .accessibilityHidden(true)
     }
 
     // MARK: - Dynamics section
 
     @ViewBuilder
     private var dynamicsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
             HStack {
                 Text("動態")
                     .font(PaladalaTheme.FontRole.sectionHeader)
-                    .textCase(.uppercase)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if model.isLoadingDynamics {
                     ProgressView().controlSize(.small)
@@ -811,21 +763,17 @@ struct UPProfileView: View {
                 )
                 .frame(maxWidth: .infinity, minHeight: 150)
             } else {
-                ForEach(Array(model.dynamicItems.enumerated()), id: \.element.id) { index, post in
-                    DynamicCardRow(post: post, repository: repository)
-                    // Same infinite-scroll lookahead as
-                    // `postsSection` — within the last 4 items
-                    // (dynamic posts are bigger than video
-                    // rows, so the buffer can be smaller).
-                    if model.dynamicHasMore, index >= model.dynamicItems.count - 4 {
-                        Color.clear
-                            .frame(height: 1)
+                LazyVStack(spacing: PaladalaTheme.Spacing.s) {
+                    ForEach(model.dynamicItems) { post in
+                        DynamicCardRow(post: post, repository: repository)
                             .onAppear {
-                                Task { await model.loadDynamics(repository: repository) }
+                                if model.dynamicHasMore, model.dynamicItems.isNearEnd(post, within: 4) {
+                                    Task { await model.loadDynamics(repository: repository) }
+                                }
                             }
-                    }
-                    if post.id != model.dynamicItems.last?.id {
-                        Divider()
+                        if post.id != model.dynamicItems.last?.id {
+                            Divider()
+                        }
                     }
                 }
                 if model.isLoadingDynamics {
@@ -846,37 +794,38 @@ struct UPProfileView: View {
                 }
             }
         }
-        .padding(14)
-        .paladalaCardSurface(materialDesign)
+        .padding(PaladalaTheme.Spacing.content)
+        .paladalaCardSurface(.liquidGlass)
     }
 
     private var dynamicRowSkeleton: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Rectangle()
-                .fill(PaladalaTheme.coolGray)
+        HStack(alignment: .top, spacing: PaladalaTheme.Spacing.m) {
+            Circle()
+                .fill(PaladalaTheme.SemanticColor.surface)
                 .frame(width: 36, height: 36)
             VStack(alignment: .leading, spacing: 6) {
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(width: 120, height: 12)
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(maxWidth: .infinity)
                     .frame(height: 12)
             }
         }
         .paladalaShimmer()
+        .accessibilityHidden(true)
     }
 
     // MARK: - Favorites section
 
     @ViewBuilder
     private var favoritesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
             HStack {
                 Text("收藏")
                     .font(PaladalaTheme.FontRole.sectionHeader)
-                    .textCase(.uppercase)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if model.isLoadingFavorites {
                     ProgressView().controlSize(.small)
@@ -905,24 +854,18 @@ struct UPProfileView: View {
                 }
             }
         }
-        .padding(14)
-        .paladalaCardSurface(materialDesign)
+        .padding(PaladalaTheme.Spacing.content)
+        .paladalaCardSurface(.liquidGlass)
     }
 
     @ViewBuilder
     private func folderRow(_ folder: FavoriteFolderSummary) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: PaladalaTheme.Spacing.m) {
             ResilientImage(url: folder.coverURL, maximumPixelSize: 256)
                 .frame(width: 64, height: 64)
-                .clipShape(Rectangle())
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
-            VStack(alignment: .leading, spacing: 4) {
+                .clipShape(.rect(cornerRadius: PaladalaTheme.Spacing.s))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
                 Text(folder.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
@@ -947,20 +890,21 @@ struct UPProfileView: View {
     }
 
     private var folderSkeleton: some View {
-        HStack(spacing: 12) {
-            Rectangle()
-                .fill(PaladalaTheme.coolGray)
+        HStack(spacing: PaladalaTheme.Spacing.m) {
+            RoundedRectangle(cornerRadius: PaladalaTheme.Spacing.s)
+                .fill(PaladalaTheme.SemanticColor.surface)
                 .frame(width: 64, height: 64)
             VStack(alignment: .leading, spacing: 6) {
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(width: 140, height: 14)
-                Rectangle()
-                    .fill(PaladalaTheme.coolGray)
+                Capsule()
+                    .fill(PaladalaTheme.SemanticColor.surface)
                     .frame(width: 80, height: 10)
             }
         }
         .paladalaShimmer()
+        .accessibilityHidden(true)
     }
 }
 
@@ -973,8 +917,8 @@ private struct DynamicCardRow: View {
     @EnvironmentObject private var router: AppRouter
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+            HStack(spacing: PaladalaTheme.Spacing.s) {
                 avatar
                 VStack(alignment: .leading, spacing: 2) {
                     Text(post.author)
@@ -999,7 +943,7 @@ private struct DynamicCardRow: View {
                 .buttonStyle(PaladalaPressBounceButtonStyle())
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, PaladalaTheme.Spacing.xs)
     }
 
     @ViewBuilder
@@ -1007,30 +951,18 @@ private struct DynamicCardRow: View {
         if let url = post.authorAvatarURL {
             ResilientImage(url: url, maximumPixelSize: 144)
                 .frame(width: 36, height: 36)
-                .clipShape(Rectangle())
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .clipShape(Circle())
+                .accessibilityHidden(true)
         } else {
-            Rectangle()
-                .fill(PaladalaTheme.biliPink)
+            Circle()
+                .fill(Color.accentColor.opacity(0.14))
                 .frame(width: 36, height: 36)
                 .overlay(
                     Image(systemName: "person.fill")
                         .font(.caption)
-                        .foregroundStyle(PaladalaTheme.ink)
+                        .foregroundStyle(Color.accentColor)
                 )
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .accessibilityHidden(true)
         }
     }
 }
@@ -1047,17 +979,11 @@ private struct UPVideoListRow: View {
     private static let rowHeight: CGFloat = 86
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: PaladalaTheme.Spacing.m) {
             ResilientImage(url: video.coverURL, maximumPixelSize: 480)
                 .frame(width: Self.thumbnailWidth, height: Self.thumbnailHeight)
-                .clipShape(Rectangle())
-                .overlay {
-                    Rectangle()
-                        .strokeBorder(
-                            PaladalaTheme.ink,
-                            lineWidth: PaladalaTheme.borderWidth
-                        )
-                }
+                .clipShape(.rect(cornerRadius: PaladalaTheme.Spacing.s))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 Text(video.title)
                     .font(.subheadline.weight(.semibold))
@@ -1076,10 +1002,9 @@ private struct UPVideoListRow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             }
-            .frame(maxHeight: Self.thumbnailHeight, alignment: .top)
             Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, minHeight: Self.rowHeight, maxHeight: Self.rowHeight, alignment: .center)
+        .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .center)
         .contentShape(Rectangle())
     }
 }
