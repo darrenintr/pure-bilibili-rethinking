@@ -1,9 +1,9 @@
 {
   "_meta": {
-    "generatedAt": "2026-11-30T08:48:43Z",
-    "githubRunId": "46383965138",
-    "githubRunNumber": "742",
-    "githubSha": "a45bfd37d6dd015811e81268a24d6700b155bc30",
+    "generatedAt": "2026-12-29T14:35:16Z",
+    "githubRunId": "52541872131",
+    "githubRunNumber": "743",
+    "githubSha": "da74eb3708d4f9364071a027e0109583d464aec1",
     "sourceScript": "scripts/generate_apps_json.py"
   },
   "apps": [
@@ -23,6 +23,14 @@
       "subtitle": "純淨嘅第三方嗶哩嗶哩 iOS 客戶端",
       "tintColor": "#FB7299",
       "versions": [
+        {
+          "buildVersion": "351",
+          "date": "2026-12-29T14:35:16Z",
+          "downloadURL": "https://github.com/darrenintr/pure-bilibili-rethinking/releases/download/v0.5.51.351/Paladala-unsigned-v0.5.51.351.ipa",
+          "localizedDescription": "add BTR playback acceleration and refresh downloads and UI\n\n\nSupport direct HLS playback and parallel DASH segment loading with configurable fallback. Update download handling, feed loading, onboarding and player views, and expand tests and documentation.",
+          "size": 8169034,
+          "version": "0.5.51"
+        },
         {
           "buildVersion": "350",
           "date": "2026-11-30T08:48:43Z",
@@ -413,6 +421,15 @@
   "description": "Paladala 嘅官方 AltStore / SideStore 源。每次 push 到 working 分支都會自動出新版本,呢個 apps.json 都會同步更新。",
   "name": "Paladala",
   "news": [
+    {
+      "appID": "com.dt.paladala",
+      "caption": "Build 351 (da74eb3)",
+      "date": "2026-12-29T14:35:16Z",
+      "identifier": "v0.5.51.351",
+      "tintColor": "#FB7299",
+      "title": "Paladala v0.5.51.351",
+      "url": "https://github.com/darrenintr/pure-bilibili-rethinking/releases/tag/v0.5.51.351"
+    },
     {
       "appID": "com.dt.paladala",
       "caption": "Build 350 (a45bfd3)",
