@@ -1,9 +1,9 @@
 {
   "_meta": {
-    "generatedAt": "2026-12-31T04:29:36Z",
-    "githubRunId": "52901310456",
-    "githubRunNumber": "745",
-    "githubSha": "cbc6d62b93301a0154a4638c97bf2fc11aa90627",
+    "generatedAt": "2026-12-31T11:40:51Z",
+    "githubRunId": "52957516624",
+    "githubRunNumber": "746",
+    "githubSha": "ebe3c42f157298384f1999a78525aebbb287a4ff",
     "sourceScript": "scripts/generate_apps_json.py"
   },
   "apps": [
@@ -23,6 +23,14 @@
       "subtitle": "純淨嘅第三方嗶哩嗶哩 iOS 客戶端",
       "tintColor": "#FB7299",
       "versions": [
+        {
+          "buildVersion": "354",
+          "date": "2026-12-31T11:40:51Z",
+          "downloadURL": "https://github.com/darrenintr/pure-bilibili-rethinking/releases/download/v0.5.54.354/Paladala-unsigned-v0.5.54.354.ipa",
+          "localizedDescription": "speed up launch and reduce feed and playback costs on older iPads\n\n\nOverlap cached and live feed loading, coalesce API work, and defer nonessential launch tasks. Fetch sized cover images with fallback, bound decoding, and release offscreen images.\n\nStream local media in bounded blocks, honor range requests, and cancel stale transfers. Reduce timed overlay updates and log allocations. Add regression coverage for these paths.",
+          "size": 8344258,
+          "version": "0.5.54"
+        },
         {
           "buildVersion": "353",
           "date": "2026-12-31T04:29:36Z",
@@ -437,6 +445,15 @@
   "description": "Paladala 嘅官方 AltStore / SideStore 源。每次 push 到 working 分支都會自動出新版本,呢個 apps.json 都會同步更新。",
   "name": "Paladala",
   "news": [
+    {
+      "appID": "com.dt.paladala",
+      "caption": "Build 354 (ebe3c42)",
+      "date": "2026-12-31T11:40:51Z",
+      "identifier": "v0.5.54.354",
+      "tintColor": "#FB7299",
+      "title": "Paladala v0.5.54.354",
+      "url": "https://github.com/darrenintr/pure-bilibili-rethinking/releases/tag/v0.5.54.354"
+    },
     {
       "appID": "com.dt.paladala",
       "caption": "Build 353 (cbc6d62)",
