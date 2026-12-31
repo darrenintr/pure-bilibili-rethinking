@@ -226,7 +226,7 @@ private struct DynamicCardDTO: Decodable, Sendable {
                 archive.decodeInt64(keys: ["mid"]),
                 authorMid
             ]
-            let ownerMid = ownerMids.compactMap { $0 }.first(where: { $0 > 0 }) ?? 0
+            let ownerMid: Int64 = ownerMids.compactMap { $0 }.first(where: { $0 > 0 }) ?? 0
             attachedVideo = BiliVideo(
                 bvid: bvid,
                 aid: aid,
