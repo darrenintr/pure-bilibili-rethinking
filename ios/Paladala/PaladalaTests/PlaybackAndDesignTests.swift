@@ -296,9 +296,9 @@ final class PlaybackAndDesignTests: XCTestCase {
     func testColdVideoDetailPushAtIPadPortraitWidth() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [OfflineDetailProtocol.self]
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        // The layout callback can precede the offline comments request.
+        // Let the client own the session until the detail task finishes.
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: URLSession(configuration: config)))
         let router = AppRouter()
         let store = MiniPlayerStore()
         // The offline metadata request halts loading before AVPlayer starts.
