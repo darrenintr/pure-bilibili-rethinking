@@ -113,6 +113,7 @@ struct BiliVideo: Identifiable, Hashable, Codable, Sendable {
     /// the request with -403 风控. The repository guard at
     /// `aiSummary(for:)` short-circuits when this is `0`.
     let ownerMid: Int64
+    var ownerFaceURL: URL? = nil
 
     /// Optional timestamp (in seconds) to resume playback from.
     /// Used when opening a video from history or a direct link
@@ -1071,6 +1072,24 @@ struct BiliLiveRoom: Identifiable, Hashable, Sendable {
     let areaName: String
     let coverURL: URL?
     let viewerCount: Int
+    var hostID: Int64? = nil
+    var hostAvatarURL: URL? = nil
+    var parentArea: LiveArea? = nil
+}
+
+struct LiveArea: Identifiable, Hashable, Sendable {
+    let id: Int
+    let name: String
+}
+
+enum LiveSort: String, CaseIterable, Sendable {
+    case popular = "online"
+    case latest = "live_time"
+}
+
+struct LiveRoomsPage: Sendable {
+    let rooms: [BiliLiveRoom]
+    let hasMore: Bool
 }
 
 /// Per-account overrides the App API needs to return a personalised
@@ -1236,6 +1255,29 @@ struct DynamicPost: Identifiable, Hashable, Sendable {
     let text: String
     let timeLabel: String
     let attachedVideo: BiliVideo?
+    let authorMid: Int64?
+    let imageURLs: [URL]
+
+    init(
+        id: String,
+        author: String,
+        authorAvatarURL: URL?,
+        text: String,
+        timeLabel: String,
+        attachedVideo: BiliVideo?,
+        authorMid: Int64? = nil,
+        imageURLs: [URL] = []
+    ) {
+        self.id = id
+        self.author = author
+        self.authorAvatarURL = authorAvatarURL
+        self.text = text
+        self.timeLabel = timeLabel
+        self.attachedVideo = attachedVideo
+        self.authorMid = authorMid
+        self.imageURLs = imageURLs
+    }
+
     /// Best-effort classification of the card shape. The follow-feed
     /// DTO exposes the same `items[]` envelope for videos, 专栏, 番剧,
     /// 直播开播 and 转发, so the decoder does not always know which

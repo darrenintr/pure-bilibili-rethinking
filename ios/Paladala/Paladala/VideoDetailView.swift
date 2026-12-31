@@ -7,11 +7,15 @@ import UIKit
 /// the full-width transport so even vertical media has usable controls.
 struct VideoDetailLayout {
     let columnWidth: CGFloat
+    let playerInset: CGFloat
+    let playerWidth: CGFloat
     let playerHeight: CGFloat
     let panelWidth: CGFloat
     let showsInfoBelowPlayer: Bool
+    let tabletLandscape: Bool
+    let topInset: CGFloat
 
-    init(viewport: CGSize, aspectRatio: CGFloat, regularWidth: Bool) {
+    init(viewport: CGSize, aspectRatio: CGFloat, regularWidth: Bool, displayScale: CGFloat) {
         let width = max(0, viewport.width)
         let height = max(0, viewport.height)
         let aspect = aspectRatio.isFinite && aspectRatio > 0 ? aspectRatio : 16.0 / 9
@@ -20,15 +24,29 @@ struct VideoDetailLayout {
         // Portrait media needs less horizontal room. Give that space to
         // the list while keeping the native transport usable in small windows.
         let portraitWeight = min(1, max(0, (16.0 / 9 - aspect) / (16.0 / 9 - 9.0 / 16)))
-        let sidebar = (width * (0.36 + 0.08 * portraitWeight)).rounded()
-        panelWidth = wide || landscape ? min(480, max(300, sidebar)) : 0
+        let wideLandscape = wide && width > height
+        tabletLandscape = wideLandscape && height >= 520
+        // One inset sets both player margins and the far edge of the sidebar.
+        // The thumbnails start at the column boundary, with no second inset.
+        playerInset = wideLandscape ? (width < 1100 ? 18 : 24) : min(width / 2, 2 / max(1, displayScale))
+        topInset = tabletLandscape ? 8 : 0
+        if tabletLandscape {
+            let contentWidth = min(410, max(304, (width * (0.305 + 0.05 * portraitWeight)).rounded()))
+            panelWidth = contentWidth + playerInset
+        } else {
+            let sidebar = (width * (0.36 + 0.08 * portraitWeight)).rounded()
+            panelWidth = wide || landscape ? min(480, max(300, sidebar)) : 0
+        }
         columnWidth = width - panelWidth
+        playerWidth = max(0, columnWidth - 2 * playerInset)
         showsInfoBelowPlayer = panelWidth > 0 && height >= 520
-        let naturalHeight = columnWidth / aspect
+        let naturalHeight = playerWidth / aspect
         if panelWidth == 0 {
             // Keep room for the tabs and a readable portion of the list,
             // including when the software keyboard shortens the window.
             playerHeight = min(naturalHeight, height * 0.56, max(height * 0.3, height - 212))
+        } else if tabletLandscape {
+            playerHeight = min(naturalHeight, height - topInset - min(224, height * 0.34))
         } else if showsInfoBelowPlayer {
             playerHeight = min(naturalHeight, height * 0.74)
         } else {
@@ -38,59 +56,141 @@ struct VideoDetailLayout {
     }
 }
 
-private enum DetailSection: Hashable {
+private extension EnvironmentValues {
+    @Entry var tabletVideoLandscape = false
+}
+
+enum VideoDetailSection: Hashable {
     case info, comments, recommendations
+
+    static func visible(selection: Self?, includesInfo: Bool, preferComments: Bool) -> Self {
+        if includesInfo { return selection ?? .info }
+        if let selection, selection != .info { return selection }
+        return preferComments ? .comments : .recommendations
+    }
+}
+
+private extension VideoDetailViewModel {
+    var displayedCommentCount: Int {
+        max(comments.count, commentsTotalCount > 0 ? commentsTotalCount : detail.replyCount)
+    }
 }
 
 private struct DetailSectionBar: View {
     let includesInfo: Bool
-    let selection: DetailSection
-    let select: (DetailSection) -> Void
+    let selection: VideoDetailSection
+    let commentCount: Int
+    let hasRecommendations: Bool
+    @Binding var autoPlayNext: Bool
+    let select: (VideoDetailSection) -> Void
+    @Environment(\.tabletVideoLandscape) private var tabletLandscape
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Namespace private var underline
 
     var body: some View {
-        HStack(spacing: 0) {
-            if includesInfo { tab(.info, "簡介", id: "videoDetail.info") }
-            tab(.comments, "評論", id: "videoDetail.comments")
-            tab(.recommendations, "推薦影片", id: "videoDetail.recommendations")
+        HStack(spacing: tabletLandscape ? 18 : 0) {
+            if tabletLandscape {
+                tab(.recommendations, "推薦", id: "videoDetail.recommendations")
+                tab(.comments, "評論", id: "videoDetail.comments")
+                Spacer(minLength: 0)
+                if selection == .recommendations, hasRecommendations, !typeSize.isAccessibilitySize {
+                    Toggle("連播", isOn: $autoPlayNext)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .tint(Color.accentColor)
+                        .fixedSize()
+                        .accessibilityLabel("自動播放下一部")
+                }
+            } else {
+                if includesInfo { tab(.info, "簡介", id: "videoDetail.info") }
+                tab(.comments, "評論", id: "videoDetail.comments")
+                tab(.recommendations, "推薦", id: "videoDetail.recommendations")
+            }
         }
-        .frame(maxWidth: 540)
+        .frame(maxWidth: 520)
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selection)
-        .padding(.bottom, PaladalaTheme.Spacing.s)
+        .frame(maxWidth: .infinity)
+        .background(alignment: .bottom) {
+            if !tabletLandscape { Divider() }
+        }
     }
 
-    private func tab(_ section: DetailSection, _ title: LocalizedStringKey, id: String) -> some View {
+    private func tab(_ section: VideoDetailSection, _ title: LocalizedStringKey, id: String) -> some View {
         let active = selection == section
         return Button {
-            guard !active else { return }
             Haptics.selection()
             select(section)
         } label: {
-            Text(title)
-                .font(.subheadline.weight(active ? .semibold : .regular))
-                .foregroundStyle(active ? Color.primary : Color.secondary)
-                .frame(minHeight: 44)
-                .overlay(alignment: .bottom) {
-                    if active {
-                        Rectangle()
-                            .fill(Color.accentColor)
-                            .frame(height: 3)
-                            .matchedGeometryEffect(id: "selection", in: underline)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(title)
+                    .font((tabletLandscape ? Font.headline : .subheadline).weight(active ? .bold : .medium))
+                if section == .comments, commentCount > 0, !typeSize.isAccessibilitySize {
+                    ViewThatFits(in: .horizontal) {
+                        if active { Text(commentCount.formatted()).fixedSize() }
+                        Text(commentCount.compactCount).minimumScaleFactor(0.8)
                     }
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity)
-                .contentShape(Rectangle())
+            }
+            .foregroundStyle(active ? (tabletLandscape ? Color.primary : Color.accentColor) : .secondary)
+            .padding(.vertical, PaladalaTheme.Spacing.s)
+            .frame(minWidth: 44, maxWidth: tabletLandscape ? nil : .infinity, minHeight: 46)
+            .overlay(alignment: .bottom) {
+                if active {
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: 26, height: 3)
+                        .matchedGeometryEffect(id: "selection", in: underline)
+                }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(section == .comments && commentCount > 0 ? commentCount.formatted() : "")
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier(id)
     }
 }
 
-/// The stats share a single baseline. Only the four actions are buttons.
-/// Keep every value readable when Split View or Dynamic Type limits space.
-private struct VideoStatisticsBar: View {
+/// Playback facts are separate from actions so the last button never
+/// disappears off the trailing edge of a compact window.
+private struct VideoMetadata: View {
+    let video: BiliVideo
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: PaladalaTheme.Spacing.l) { facts }
+                .fixedSize()
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) { facts }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+    }
+
+    @ViewBuilder private var facts: some View {
+        fact("播放", symbol: "play.fill", value: video.viewCount.compactCount)
+        fact("彈幕", symbol: "text.bubble", value: video.danmakuCount.compactCount)
+        if video.duration > 0 {
+            fact("時長", symbol: "clock", value: video.duration.mmss)
+        }
+    }
+
+    private func fact(_ name: String, symbol: String, value: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).imageScale(.small)
+            Text(value)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(value)
+    }
+}
+
+private struct VideoActionsBar: View {
     @ObservedObject var model: VideoDetailViewModel
     let repository: PaladalaRepository
     @EnvironmentObject private var auth: AuthStore
@@ -103,97 +203,110 @@ private struct VideoStatisticsBar: View {
     @State private var pickingFolder = false
     @State private var failure: String?
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.tabletVideoLandscape) private var tabletLandscape
     private var video: BiliVideo { model.detail }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            row
-            ScrollView(.horizontal, showsIndicators: false) {
-                row.fixedSize(horizontal: true, vertical: false)
+        actions
+            .accessibilityIdentifier("videoDetail.statistics")
+            .task(id: auth.activeAccount?.mid) {
+                liked = nil
+                saved = false
+                guard auth.isLoggedIn else { return }
+                let initial = try? await repository.isVideoLiked(video: video)
+                guard !Task.isCancelled, !updatingLike, liked == nil else { return }
+                liked = initial
             }
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        }
-        .accessibilityIdentifier("videoDetail.statistics")
-        .task(id: auth.activeAccount?.mid) {
-            liked = nil
-            saved = false
-            guard auth.isLoggedIn else { return }
-            let initial = try? await repository.isVideoLiked(video: video)
-            guard !Task.isCancelled, !updatingLike, liked == nil else { return }
-            liked = initial
-        }
-        .alert("操作失敗", isPresented: Binding(
-            get: { failure != nil }, set: { if !$0 { failure = nil } }
-        )) {
-            Button(L10n.common.done, role: .cancel) {}
-        } message: {
-            Text(failure ?? "")
-        }
-        .overlay {
-            if let toast = model.coinToast {
-                CoinToastBanner(text: toast)
-                    .allowsHitTesting(false)
-                    .task(id: toast) {
-                        do { try await Task.sleep(for: .milliseconds(1800)) } catch { return }
-                        model.clearCoinToast()
-                    }
+            .alert("操作失敗", isPresented: Binding(
+                get: { failure != nil }, set: { if !$0 { failure = nil } }
+            )) {
+                Button(L10n.common.done, role: .cancel) {}
+            } message: {
+                Text(failure ?? "")
             }
-        }
-        .onChange(of: auth.activeAccount?.mid) { _, _ in
-            pickingFolder = false
-            folders.removeAll()
-        }
+            .overlay {
+                if let toast = model.coinToast {
+                    CoinToastBanner(text: toast)
+                        .allowsHitTesting(false)
+                        .task(id: toast) {
+                            do { try await Task.sleep(for: .milliseconds(1800)) } catch { return }
+                            model.clearCoinToast()
+                        }
+                }
+            }
+            .onChange(of: auth.activeAccount?.mid) { _, _ in
+                pickingFolder = false
+                folders.removeAll()
+            }
     }
 
-    private var row: some View {
-        HStack(spacing: 0) {
-            metric("播放", "play.fill", video.viewCount.compactCount)
-            Spacer(minLength: 16)
-            metric("彈幕", "text.bubble", video.danmakuCount.compactCount)
-            Spacer(minLength: 16)
-            metric("評論", "bubble.left.and.bubble.right", video.replyCount.compactCount)
-            Spacer(minLength: 16)
-            metric("時長", "clock", video.duration.mmss)
-            Spacer(minLength: 16)
-            Divider().frame(height: 18)
-            Spacer(minLength: 16)
-            Button(action: toggleLike) {
-                metric(liked == true ? "取消按讚" : "按讚", liked == true ? "hand.thumbsup.fill" : "hand.thumbsup",
-                       video.likeCount.compactCount, active: liked == true, action: true)
-            }
-            .disabled(updatingLike)
-            .accessibilityIdentifier("videoDetail.like")
-            Spacer(minLength: 16)
-            coinButton
-            Spacer(minLength: 16)
-            favoriteButton
-            if let url = video.shareURL {
-                Spacer(minLength: 16)
-                ShareLink(item: url, subject: Text(video.title)) {
-                    metric("分享", "square.and.arrow.up", video.shareCount?.compactCount, action: true)
+    private var actions: some View {
+        HStack(spacing: 6) {
+            if typeSize.isAccessibilitySize {
+                VStack(spacing: 6) {
+                    likeButton
+                    favoriteButton
                 }
-            } else if let count = video.shareCount {
-                Spacer(minLength: 16)
-                metric("分享", "square.and.arrow.up", count.compactCount)
+                VStack(spacing: 6) {
+                    coinButton
+                    shareButton
+                }
+            } else {
+                likeButton
+                coinButton
+                favoriteButton
+                shareButton
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PaladalaPressBounceButtonStyle())
         .menuStyle(.button)
     }
 
-    private func metric(_ name: String, _ symbol: String, _ value: String?,
-                        active: Bool = false, action: Bool = false) -> some View {
-        HStack(spacing: 6) {
+    private var likeButton: some View {
+        Button(action: toggleLike) {
+            metric(liked == true ? "取消按讚" : "按讚", liked == true ? "hand.thumbsup.fill" : "hand.thumbsup",
+                   video.likeCount.compactCount, active: liked == true)
+        }
+        .disabled(updatingLike)
+        .accessibilityIdentifier("videoDetail.like")
+    }
+
+    @ViewBuilder private var shareButton: some View {
+        if let url = video.shareURL {
+            ShareLink(item: url, subject: Text(video.title)) {
+                metric("分享", "square.and.arrow.up", video.shareCount?.compactCount)
+            }
+            .accessibilityIdentifier("videoDetail.share")
+        } else if let count = video.shareCount {
+            metric("分享", "square.and.arrow.up", count.compactCount)
+                .opacity(0.55)
+        }
+    }
+
+    private func metric(_ name: String, _ symbol: String, _ value: String?, active: Bool = false) -> some View {
+        let inline = tabletLandscape && !typeSize.isAccessibilitySize
+        let layout = inline ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(spacing: 5))
+        return layout {
             Image(systemName: symbol)
-                .font(action ? .body : .footnote)
+                .font(inline ? .body.weight(.medium) : .title3.weight(.medium))
+                .frame(minHeight: 24)
             Text(value ?? name)
-                .font(.subheadline.weight(action ? .medium : .regular))
+                .font(.footnote.weight(.medium))
                 .monospacedDigit()
                 .contentTransition(.numericText())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
-        .foregroundStyle(active ? Color.accentColor : (action ? .primary : .secondary))
-        .fixedSize()
-        .frame(minWidth: 44, minHeight: 44)
+        .foregroundStyle(active ? Color.accentColor : .primary)
+        .padding(.vertical, 6)
+        .padding(.horizontal, inline ? 12 : 0)
+        .background {
+            if inline {
+                Capsule().fill(active ? Color.accentColor.opacity(0.12) : Color(uiColor: .quaternarySystemFill))
+            }
+        }
+        .frame(maxWidth: inline ? nil : .infinity, minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name)
@@ -218,7 +331,7 @@ private struct VideoStatisticsBar: View {
         } label: {
             metric("投幣", model.coinGiven > 0 ? "b.circle.fill" : "b.circle",
                    video.coinCount.map { ($0 + model.coinGiven).compactCount },
-                   active: model.coinGiven > 0, action: true)
+                   active: model.coinGiven > 0)
         }
         .disabled(model.coinInFlight)
         .accessibilityIdentifier("videoDetail.coin")
@@ -227,7 +340,7 @@ private struct VideoStatisticsBar: View {
     private var favoriteButton: some View {
         Button(action: chooseFolder) {
             metric("收藏", saved ? "star.fill" : "star", video.favoriteCount?.compactCount,
-                   active: saved, action: true)
+                   active: saved)
         }
         .disabled(saving)
         .accessibilityIdentifier("videoDetail.favorite")
@@ -428,7 +541,7 @@ struct VideoDetailView: View {
     @AppStorage("paladala.playbackRate") private var playbackRate: Double = 1.0
     @AppStorage("paladala.autoPlayNext") private var autoPlayNext = false
     @State private var presentationSize: CGSize = .zero
-    @State private var selectedSection: DetailSection?
+    @State private var selectedSection: VideoDetailSection?
     @State private var showsFullDescription = false
     @State private var newCommentText = ""
     @State private var isSubmittingComment = false
@@ -460,8 +573,7 @@ struct VideoDetailView: View {
     /// `BiliAudioQuality.defaultID` (128 kbps AAC, universally
     /// available without VIP).
     @AppStorage("paladala.preferredAudioQuality") private var storedPreferredAudioQuality: Int = BiliAudioQuality.defaultID
-    /// Material design preference — drives glass vs M3 surfaces
-    /// on the control panel and comment card.
+    /// Use the scene's material preference for navigation and retry buttons.
     @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
     /// User's preferred subtitle visibility. The timed-text track
     /// still loads in the background so enabling subtitles during
@@ -500,6 +612,7 @@ struct VideoDetailView: View {
     @State private var nextUpCountdown: Int = 5
     @State private var nextUpCountdownTask: Task<Void, Never>?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// PR-4 (M3): the saved-time-confirmation sheet.  Nil until
     /// the user has progress > 30 s for this bvid.  When set,
@@ -542,14 +655,13 @@ struct VideoDetailView: View {
         GeometryReader { geo in
             let layout = VideoDetailLayout(
                 viewport: geo.size, aspectRatio: videoAspectRatio,
-                regularWidth: horizontalSizeClass == .regular
+                regularWidth: horizontalSizeClass == .regular, displayScale: displayScale
             )
             // Never reparent the AVKit controller when the window changes shape.
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     playerSurface
-                        .frame(width: layout.columnWidth, height: layout.playerHeight)
-                        .clipped()
+                        .frame(width: layout.playerWidth, height: layout.playerHeight)
                         .onAppear { sleepTimer.setController(playerController) }
                         .onDisappear { sleepTimer.setController(nil) }
                         .onChange(of: playerController.map(ObjectIdentifier.init)) { _, _ in
@@ -558,8 +670,11 @@ struct VideoDetailView: View {
                         .overlay {
                             if isShowingNextUp { nextUpOverlay }
                         }
+                        .clipped()
+                        .padding(.horizontal, layout.playerInset)
                     if layout.showsInfoBelowPlayer {
                         sectionScrollView(.info, belowPlayer: true)
+                            .padding(.horizontal, layout.tabletLandscape ? layout.playerInset : 0)
                     } else if layout.panelWidth == 0 {
                         detailPanel(includesInfo: true)
                     }
@@ -567,12 +682,29 @@ struct VideoDetailView: View {
                 .frame(width: layout.columnWidth)
                 if layout.panelWidth > 0 {
                     detailPanel(includesInfo: !layout.showsInfoBelowPlayer)
+                        .padding(.trailing, layout.tabletLandscape ? layout.playerInset : 0)
                         .frame(width: layout.panelWidth)
+                        .background {
+                            if !layout.tabletLandscape {
+                                Color(uiColor: .secondarySystemBackground)
+                                    .overlay(alignment: .leading) { Divider() }
+                            }
+                        }
+                }
+            }
+            .environment(\.tabletVideoLandscape, layout.tabletLandscape)
+            .padding(.top, layout.topInset)
+            .toolbar {
+                if layout.tabletLandscape {
+                    ToolbarItem(placement: .topBarLeading) {
+                        toolStrip(.full, inToolbar: true)
+                    }
                 }
             }
         }
-        .paladalaBackdrop()
-        .navigationTitle(model.detail.ownerName)
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+        .onChange(of: model.subtitleEnabled) { _, value in storedSubtitleEnabled = value }
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(verticalSizeClass == .compact ? .hidden : .automatic, for: .tabBar)
         .toolbar {
@@ -600,15 +732,6 @@ struct VideoDetailView: View {
                     .accessibilityLabel("外掛已固定 CDN 節點 \(pin)，點選前往設定")
                 }
             }
-            // Tappable owner-name button in the nav-bar centre.
-            // Uses `NavigationLink(value:)` — Apple's official
-            // idiom — so the destination is registered with the
-            // parent `NavigationStack` rather than mutating the
-            // router directly. The plain button style suppresses
-            // the default link tint so the title keeps the
-            // system chrome. Hidden when `ownerMid == 0` so
-            // synthesised `BiliVideo`s (history rows, search
-            // hits) fall back to plain title text.
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     prepareLANShare()
@@ -798,10 +921,18 @@ struct VideoDetailView: View {
     }
 
     private func detailPanel(includesInfo: Bool) -> some View {
-        let defaultSection: DetailSection = includesInfo ? .info : .recommendations
-        let current = !includesInfo && selectedSection == .info ? .recommendations : selectedSection ?? defaultSection
+        // Only choose a fallback for an untouched sidebar. A deliberate
+        // selection, including an empty queue the user wants to retry, wins.
+        let showDiscussion = !model.isLoading && !model.relatedVideosLoading &&
+            model.relatedVideos.isEmpty && !model.comments.isEmpty
+        let current = VideoDetailSection.visible(
+            selection: selectedSection, includesInfo: includesInfo, preferComments: showDiscussion
+        )
         return VStack(spacing: 0) {
-            DetailSectionBar(includesInfo: includesInfo, selection: current) {
+            DetailSectionBar(includesInfo: includesInfo, selection: current,
+                             commentCount: model.displayedCommentCount,
+                             hasRecommendations: !model.relatedVideos.isEmpty,
+                             autoPlayNext: $autoPlayNext) {
                 selectedSection = $0
             }
             sectionScrollView(current)
@@ -810,21 +941,23 @@ struct VideoDetailView: View {
 
     // The combined section and toolbar types exhausted the iPad main stack
     // when SwiftUI resolved them during the first navigation transition.
-    private func sectionScrollView(_ section: DetailSection, belowPlayer: Bool = false) -> some View {
+    private func sectionScrollView(_ section: VideoDetailSection, belowPlayer: Bool = false) -> some View {
         DetailSectionScrollView(section: section, belowPlayer: belowPlayer) {
             switch section {
             case .info:
                 VideoInfoSection(
                     model: model, repository: repository, playerController: playerController,
                     belowPlayer: belowPlayer, materialDesign: materialDesign,
-                    showsFullDescription: $showsFullDescription, storedSubtitleEnabled: $storedSubtitleEnabled,
-                    retry: { loadRevision += 1 }, toolStrip: toolStrip
+                    showsFullDescription: $showsFullDescription,
+                    retry: { loadRevision += 1 }, selectComments: { selectedSection = .comments },
+                    toolStrip: { toolStrip($0) }
                 )
             case .comments:
                 VideoCommentsSection(
                     model: model, repository: repository, materialDesign: materialDesign,
                     storedCommentSort: $storedCommentSort, newCommentText: $newCommentText,
-                    isSubmittingComment: $isSubmittingComment
+                    isSubmittingComment: $isSubmittingComment,
+                    selectComments: { selectedSection = .comments }
                 )
             case .recommendations:
                 VideoRecommendationsSection(model: model, repository: repository, autoPlayNext: $autoPlayNext)
@@ -834,9 +967,9 @@ struct VideoDetailView: View {
         }
     }
 
-    private func toolStrip(_ layout: VideoToolStrip.Layout) -> VideoToolStrip {
+    private func toolStrip(_ layout: VideoToolStrip.Layout, inToolbar: Bool = false) -> VideoToolStrip {
         VideoToolStrip(
-            layout: layout, model: model, repository: repository, playerController: playerController,
+            layout: layout, inToolbar: inToolbar, model: model, repository: repository, playerController: playerController,
             sleepTimer: sleepTimer, playbackRate: $playbackRate,
             storedPreferredQn: $storedPreferredQn, storedPreferredAudioQuality: $storedPreferredAudioQuality,
             videoUpgradeReason: $videoUpgradeReason, videoUpgradeLabel: $videoUpgradeLabel,
@@ -1132,17 +1265,20 @@ struct VideoDetailView: View {
 /// Defer the selected content until SwiftUI evaluates this scroll view,
 /// after the enclosing GeometryReader and column stacks have returned.
 private struct DetailSectionScrollView<Content: View>: View {
-    let section: DetailSection
+    let section: VideoDetailSection
     let belowPlayer: Bool
     @ViewBuilder let content: () -> Content
     let loadMore: () -> Void
+    @Environment(\.tabletVideoLandscape) private var tabletLandscape
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m, content: content)
-                .paladalaGlassGroup()
-                .padding(.horizontal, belowPlayer ? PaladalaTheme.Spacing.xl : PaladalaTheme.Spacing.m)
-                .padding(.bottom, PaladalaTheme.Spacing.l)
+                .padding(.horizontal, tabletLandscape ? 0 : (belowPlayer ? PaladalaTheme.Spacing.xxl : PaladalaTheme.Spacing.l))
+                .padding(.top, belowPlayer ? PaladalaTheme.Spacing.xl : PaladalaTheme.Spacing.m)
+                .padding(.bottom, PaladalaTheme.Spacing.xxl)
+                .frame(maxWidth: belowPlayer ? .infinity : 720)
+                .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
         .onScrollGeometryChange(for: Bool.self) { geometry in
@@ -1155,6 +1291,103 @@ private struct DetailSectionScrollView<Content: View>: View {
     }
 }
 
+private struct VideoCreator: View {
+    let video: BiliVideo
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        if video.ownerMid > 0 {
+            NavigationLink(value: UPProfileRoute.up(mid: video.ownerMid)) { identity }
+                .buttonStyle(PaladalaPressBounceButtonStyle())
+                .accessibilityHint("開啟 UP 主個人主頁")
+        } else {
+            identity
+        }
+    }
+
+    private var identity: some View {
+        HStack(spacing: 10) {
+            ResilientImage(url: video.ownerFaceURL, maximumPixelSize: 144,
+                           placeholderInitial: String(video.ownerName.prefix(1)))
+                .frame(width: 38, height: 38)
+                .clipShape(Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(video.ownerName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                    if video.ownerMid > 0 {
+                        Image(systemName: "chevron.forward")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                if let date = video.publishDate {
+                    Text(date.relativeDateLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .multilineTextAlignment(.leading)
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct VideoDescription: View {
+    let text: String
+    @Binding var expanded: Bool
+    @State private var previewHeight: CGFloat = 0
+    @State private var fullHeight: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let description = Text(text)
+            .font(.subheadline)
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        VStack(alignment: .leading, spacing: 0) {
+            description
+                .lineLimit(expanded ? nil : 2)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                    if !expanded { previewHeight = height }
+                }
+                .background {
+                    if !expanded {
+                        description.hidden()
+                            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { fullHeight = $0 }
+                    }
+                }
+
+            if expanded || fullHeight > previewHeight + 1 {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        expanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(expanded ? "收起" : "顯示更多")
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel(expanded ? "收起影片說明" : "展開影片說明")
+            }
+        }
+    }
+}
+
 private struct VideoInfoSection: View {
     @ObservedObject var model: VideoDetailViewModel
     let repository: PaladalaRepository
@@ -1162,110 +1395,97 @@ private struct VideoInfoSection: View {
     let belowPlayer: Bool
     let materialDesign: MaterialDesign
     @Binding var showsFullDescription: Bool
-    @Binding var storedSubtitleEnabled: Bool
+    @Environment(\.tabletVideoLandscape) private var tabletLandscape
     let retry: () -> Void
+    let selectComments: () -> Void
     let toolStrip: (VideoToolStrip.Layout) -> VideoToolStrip
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        titleBlock
-            .padding(.top, belowPlayer ? PaladalaTheme.Spacing.xl : PaladalaTheme.Spacing.xs)
+        header
+        if let error = model.errorMessage {
+            VStack(alignment: .leading, spacing: 8) {
+                ErrorBanner(message: error)
+                if model.playback == nil {
+                    Button(action: retry) {
+                        Label("重試播放", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(PaladalaGlassButtonStyle(materialDesign: materialDesign))
+                }
+            }
+        }
+        let description = model.detail.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !description.isEmpty {
+            VideoDescription(text: description, expanded: $showsFullDescription)
+        }
         if model.aiSummary != nil || model.aiSummaryLoading {
             aiSummarySection
         }
-    }
-
-    private var authorLink: some View {
-        NavigationLink(value: UPProfileRoute.up(mid: model.detail.ownerMid)) {
-            HStack(spacing: 8) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.title)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                Text(model.detail.ownerName)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.tertiary)
+        if !belowPlayer {
+            if let index = model.nextUpIndex, model.relatedVideos.indices.contains(index) {
+                let next = model.relatedVideos[index]
+                NavigationLink(value: next) {
+                    RelatedVideoCard(video: next, isNextUp: true)
+                }
+                .buttonStyle(PaladalaPressBounceButtonStyle())
+            } else if model.relatedVideos.isEmpty, !model.relatedVideosLoading,
+                      model.aiSummary == nil, !model.aiSummaryLoading,
+                      let comment = model.comments.first {
+                VideoCommentPreview(comment: comment, sort: model.commentSort, open: selectComments)
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(PaladalaPressBounceButtonStyle())
-        .accessibilityHint("開啟 UP 主個人主頁")
     }
 
-    private var titleBlock: some View {
-        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
-            HStack(alignment: .firstTextBaseline, spacing: PaladalaTheme.Spacing.m) {
+    private var header: some View {
+        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m) {
+            VStack(alignment: .leading, spacing: 7) {
                 Text(model.detail.title)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(belowPlayer ? .title2.bold() : .title3.bold())
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("videoDetail.title")
-                if !model.detail.description.isEmpty {
-                    Button {
-                        showsFullDescription.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            if !typeSize.isAccessibilitySize {
-                                Text(showsFullDescription ? "收起" : "說明")
-                            }
-                            Image(systemName: showsFullDescription ? "chevron.up" : "chevron.down")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .font(.subheadline.weight(.medium))
-                        .fixedSize()
-                        .frame(minWidth: 44)
-                        .contentShape(Rectangle().inset(by: -8))
-                    }
-                    .accessibilityLabel(showsFullDescription ? "收起影片說明" : "展開影片說明")
-                }
+                VideoMetadata(video: model.detail)
             }
-            VideoStatisticsBar(model: model, repository: repository)
-                .id(model.detail.id)
-            if showsFullDescription && !model.detail.description.isEmpty {
-                Text(model.detail.description)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding(.bottom, PaladalaTheme.Spacing.s)
+            if tabletLandscape {
+                let layout = typeSize >= .xxLarge
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                    : AnyLayout(HStackLayout(spacing: 12))
+                layout {
+                    VideoCreator(video: model.detail)
+                        .frame(minWidth: 130, maxWidth: .infinity, alignment: .leading)
+                    actions
+                        .layoutPriority(1)
+                }
+            } else {
+                creatorAndTools
+                actions
             }
             Divider()
-            HStack(spacing: PaladalaTheme.Spacing.m) {
-                if model.detail.ownerMid > 0 {
-                    authorLink.frame(minWidth: 116, alignment: .leading)
-                    Spacer(minLength: 0)
-                }
-                playbackTools
-            }
-            .padding(.top, PaladalaTheme.Spacing.xs)
-            if let error = model.errorMessage {
-                VStack(alignment: .leading, spacing: 8) {
-                    ErrorBanner(message: error)
-                    if model.playback == nil {
-                        Button(action: retry) {
-                            Label("重試播放", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(PaladalaGlassButtonStyle(materialDesign: materialDesign))
-                    }
-                }
-            }
         }
     }
 
-    private var playbackTools: some View {
-        ViewThatFits(in: .horizontal) {
-            toolStrip(.full)
-            toolStrip(.captions)
-            toolStrip(.menu)
+    private var actions: some View {
+        VideoActionsBar(model: model, repository: repository)
+            .id(model.detail.id)
+    }
+
+    private var creatorAndTools: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: PaladalaTheme.Spacing.s))
+            : AnyLayout(HStackLayout(spacing: PaladalaTheme.Spacing.s))
+        return layout {
+            VideoCreator(video: model.detail)
+                .frame(minWidth: 118, maxWidth: .infinity, alignment: .leading)
+            ViewThatFits(in: .horizontal) {
+                toolStrip(.full)
+                toolStrip(.standard)
+                toolStrip(.quick)
+                toolStrip(.menu)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .onChange(of: model.subtitleEnabled) { _, value in storedSubtitleEnabled = value }
     }
 
     /// Bilibili official "AI 视频总结" card. Header row is
@@ -1292,27 +1512,30 @@ private struct VideoInfoSection: View {
                         ProgressView()
                             .controlSize(.mini)
                     } else if let summary = model.aiSummary {
-                        Text("\(summary.outline.count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        if !summary.outline.isEmpty {
+                            Text("\(summary.outline.count) 個章節")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                         Image(systemName: model.aiSummaryExpanded
                               ? "chevron.up" : "chevron.down")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
                 }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint(model.aiSummaryExpanded
-                               ? "Tap to collapse"
-                               : "Tap to expand")
+            .accessibilityHint(model.aiSummaryExpanded ? "收起摘要" : "展開摘要")
 
             if model.aiSummaryExpanded, let summary = model.aiSummary {
                 aiSummaryExpandedBody(summary)
             }
         }
-        .padding(PaladalaTheme.Spacing.l)
-        .paladalaCardSurface(.liquidGlass)
+        .padding(.horizontal, tabletLandscape ? 0 : PaladalaTheme.Spacing.m)
+        .padding(.vertical, tabletLandscape ? 0 : PaladalaTheme.Spacing.s)
+        .background(Color.accentColor.opacity(tabletLandscape ? 0 : 0.065), in: .rect(cornerRadius: 14))
     }
 
     /// Body of the AI summary card (rendered only when expanded).
@@ -1427,12 +1650,13 @@ private struct VideoInfoSection: View {
     }
 }
 
-/// A separate view keeps ViewThatFits from storing three expanded menu
-/// hierarchies in the title block while it tries different widths.
+/// Keep the menu hierarchy out of the title block while ViewThatFits
+/// tries progressively smaller sets of shortcuts.
 private struct VideoToolStrip: View {
-    enum Layout { case full, captions, menu }
+    enum Layout { case full, standard, quick, menu }
 
     let layout: Layout
+    let inToolbar: Bool
     @ObservedObject var model: VideoDetailViewModel
     let repository: PaladalaRepository
     let playerController: PlayerController?
@@ -1448,37 +1672,34 @@ private struct VideoToolStrip: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if layout != .menu {
-                subtitleToggle
-                danmakuToggle
-            }
-            if layout == .full {
+            if showsSubtitles { subtitleToggle }
+            if layout != .menu { danmakuToggle }
+            if showsQuality {
                 Divider().frame(height: 18).padding(.horizontal, 6)
                 qualityMenu
-                speedMenu
-                downloadButton
             }
+            if layout != .menu { speedMenu }
+            if layout == .full { downloadButton }
             Menu {
-                if layout == .menu {
+                if !showsSubtitles, model.subtitleTrack != nil {
                     Toggle(isOn: $model.subtitleEnabled) {
                         Label("字幕", systemImage: "captions.bubble")
                     }
-                    .disabled(model.subtitleTrack == nil)
+                }
+                if layout == .menu {
                     Toggle(isOn: $model.danmakuEnabled) {
                         Label("彈幕", systemImage: "text.bubble")
                     }
                 }
-                if layout != .full {
-                    qualityMenu
-                    speedMenu
-                }
+                if !showsQuality { qualityMenu }
+                if layout == .menu { speedMenu }
                 audioQualityMenu
                 sleepTimerMenu
                 if layout != .full { downloadButton }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.body.weight(.semibold))
-                    .frame(width: 44, height: 44)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("播放設定")
@@ -1487,9 +1708,19 @@ private struct VideoToolStrip: View {
         .buttonStyle(.plain)
         .menuStyle(.button)
         .font(.subheadline.weight(.medium))
-        .padding(.horizontal, layout == .menu ? 0 : 6)
+        .padding(.horizontal, layout == .menu ? 0 : 4)
         .fixedSize()
-        .paladalaGlassSurface(in: Capsule())
+        .background(.quaternary.opacity(inToolbar ? 0 : 0.4), in: Capsule())
+    }
+
+    // On a phone, prioritise an available caption track in the space
+    // normally used by the quality menu. Both remain reachable in More.
+    private var showsSubtitles: Bool {
+        model.subtitleTrack != nil && (layout == .full || layout == .standard)
+    }
+
+    private var showsQuality: Bool {
+        layout == .full || (layout == .standard && !showsSubtitles)
     }
 
     /// Playback-rate menu — 0.5x through 5x. Persisted via
@@ -1531,7 +1762,6 @@ private struct VideoToolStrip: View {
 
     private var subtitleToggle: some View {
         playbackToggle("字幕", symbol: "captions.bubble", isOn: $model.subtitleEnabled)
-            .disabled(model.subtitleTrack == nil)
     }
 
     private var danmakuToggle: some View {
@@ -1546,7 +1776,7 @@ private struct VideoToolStrip: View {
             Image(systemName: isOn.wrappedValue ? symbol + ".fill" : symbol)
                 .font(.body.weight(.medium))
                 .foregroundStyle(isOn.wrappedValue ? Color.accentColor : .primary)
-                .frame(width: 44, height: 44)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(Text(title))
@@ -1807,6 +2037,36 @@ private struct VideoToolStrip: View {
     }
 }
 
+private struct VideoCommentPreview: View {
+    let comment: BiliComment
+    let sort: CommentSort
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
+                HStack {
+                    Text(sort == .hot ? "熱門評論" : "最新評論")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "chevron.forward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text("\(Text(comment.authorName).bold())　\(comment.message)")
+                    .font(.subheadline)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(PaladalaTheme.Spacing.m)
+            .background(.quaternary.opacity(0.45), in: .rect(cornerRadius: 14))
+        }
+        .buttonStyle(PaladalaPressBounceButtonStyle())
+        .accessibilityHint("查看評論")
+    }
+}
+
 private struct VideoCommentsSection: View {
     @ObservedObject var model: VideoDetailViewModel
     let repository: PaladalaRepository
@@ -1814,38 +2074,44 @@ private struct VideoCommentsSection: View {
     @Binding var storedCommentSort: String
     @Binding var newCommentText: String
     @Binding var isSubmittingComment: Bool
+    let selectComments: () -> Void
+    @FocusState private var composing: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack {
-            if model.commentsLoading {
-                ProgressView().controlSize(.small)
-            } else {
-                let count = max(model.comments.count, model.commentsTotalCount)
-                Text("\(count > 0 ? count : model.detail.replyCount) 則評論")
+        let loading = (model.isLoading || model.commentsLoading) && model.comments.isEmpty
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: PaladalaTheme.Spacing.s))
+            : AnyLayout(HStackLayout(spacing: PaladalaTheme.Spacing.m))
+        layout {
+            if typeSize.isAccessibilitySize {
+                Text("\(model.displayedCommentCount) 則評論")
                     .font(.headline)
-                    .contentTransition(.numericText())
+                    .accessibilityAddTraits(.isHeader)
             }
-            Spacer()
-            commentSortPicker
+            commentSortPicker.fixedSize()
+            if model.commentsErrorMessage == nil && !loading {
+                commentInputField
+            } else if loading {
+                ProgressView().controlSize(.small)
+            }
         }
         if let error = model.commentsErrorMessage {
             ErrorBanner(message: error) {
                 Haptics.tap()
                 Task { await model.loadComments(repository: repository) }
             }
-        } else if (model.isLoading || model.commentsLoading) && model.comments.isEmpty {
+        } else if loading {
             CommentSkeletonRows()
+        } else if model.comments.isEmpty {
+            ContentUnavailableView("暫無公開評論", systemImage: "text.bubble")
         } else {
-            commentInputField
-            if model.comments.isEmpty {
-                ContentUnavailableView("暫無公開評論", systemImage: "text.bubble")
-                    .paladalaCardSurface(.liquidGlass)
-            } else {
-                ForEach(model.comments) { comment in
-                    CommentRow(comment: comment, video: model.detail, repository: repository, model: model)
-                }
-                loadMoreFooter
+            ForEach(model.comments) { comment in
+                CommentRow(comment: comment, video: model.detail, repository: repository, model: model)
+                    .padding(.bottom, PaladalaTheme.Spacing.l)
+                    .overlay(alignment: .bottom) { Divider() }
             }
+            loadMoreFooter
         }
     }
 
@@ -1854,6 +2120,7 @@ private struct VideoCommentsSection: View {
         return Menu {
             ForEach(CommentSort.allCases) { sort in
                 Button {
+                    selectComments()
                     storedCommentSort = sort.rawValue
                     Task { await model.setCommentSort(sort, repository: repository) }
                 } label: {
@@ -1867,11 +2134,13 @@ private struct VideoCommentsSection: View {
         } label: {
             HStack(spacing: PaladalaTheme.Spacing.xs) {
                 Text(selected.title)
-                Image(systemName: "chevron.down")
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold))
             }
-            .font(.subheadline.weight(.medium))
+            .font(.subheadline.weight(.semibold))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .paladalaButton()
+        .buttonStyle(.plain)
         .disabled(model.commentsLoading || model.commentsLoadingMore)
         .accessibilityLabel("評論排序")
         .accessibilityValue(selected.title)
@@ -1900,7 +2169,7 @@ private struct VideoCommentsSection: View {
                 }
                 .padding(.vertical, 12)
             } else if !model.comments.isEmpty {
-                Text("已顯示所有評論")
+                Text("已顯示 \(model.comments.count) 則主評論")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity)
@@ -1912,12 +2181,17 @@ private struct VideoCommentsSection: View {
     private var commentInputField: some View {
         HStack(spacing: PaladalaTheme.Spacing.s) {
             TextField("說點什麼…", text: $newCommentText, axis: .vertical)
+                .focused($composing)
+                .onChange(of: composing) { _, focused in
+                    // The keyboard can switch a tall sidebar back to three tabs.
+                    if focused { selectComments() }
+                }
                 .textFieldStyle(.plain)
                 .lineLimit(1...4)
                 .padding(.horizontal, PaladalaTheme.Spacing.l)
                 .padding(.vertical, PaladalaTheme.Spacing.s)
                 .frame(minHeight: 44)
-                .paladalaGlassSurface(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .background(.quaternary.opacity(0.65), in: .rect(cornerRadius: 22))
                 .disabled(isSubmittingComment)
             Button {
                 isSubmittingComment = true
@@ -1937,7 +2211,8 @@ private struct VideoCommentsSection: View {
                     Image(systemName: "arrow.up").font(.headline)
                 }
             }
-            .paladalaButton(prominent: true)
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.circle)
             .controlSize(.large)
             .accessibilityLabel(L10n.video.publish)
             .disabled(newCommentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmittingComment)
@@ -1949,6 +2224,8 @@ private struct VideoRecommendationsSection: View {
     @ObservedObject var model: VideoDetailViewModel
     let repository: PaladalaRepository
     @Binding var autoPlayNext: Bool
+    @Environment(\.tabletVideoLandscape) private var tabletLandscape
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         if model.relatedVideos.isEmpty {
@@ -1964,12 +2241,14 @@ private struct VideoRecommendationsSection: View {
                     }
                     .buttonStyle(.bordered)
                 }
-                .paladalaCardSurface(.liquidGlass)
             }
         } else {
-            Toggle("自動播放下一集", isOn: $autoPlayNext)
-                .font(.subheadline.weight(.medium))
-                .padding(.horizontal, PaladalaTheme.Spacing.xs)
+            if !tabletLandscape || typeSize.isAccessibilitySize {
+                Toggle("自動播放下一部", isOn: $autoPlayNext)
+                    .font(.subheadline.weight(.medium))
+                    .frame(minHeight: 44)
+                    .tint(Color.accentColor)
+            }
             ForEach(model.relatedVideos) { related in
                 NavigationLink(value: related) {
                     RelatedVideoCard(video: related, isNextUp: related.id == model.nextUpVideoID)
@@ -1988,7 +2267,7 @@ private struct CommentRow: View {
     @EnvironmentObject private var router: AppRouter
 
     var body: some View {
-        DiscussionCommentCard(comment: comment, openReplies: openReplies, like: likeComment) {
+        DiscussionCommentContent(comment: comment, openReplies: openReplies, like: likeComment) {
             if !comment.replies.isEmpty || comment.replyCount > 0 {
                 VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
                     ForEach(comment.replies) { reply in
@@ -2008,7 +2287,7 @@ private struct CommentRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(PaladalaTheme.Spacing.m)
-                .background(.quaternary, in: .rect(cornerRadius: PaladalaTheme.Spacing.m))
+                .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: PaladalaTheme.Spacing.m))
             }
         }
     }
@@ -2075,11 +2354,10 @@ private struct CommentSkeletonRows: View {
                         .frame(maxWidth: 210)
                         .frame(height: 12)
                 }
-                .padding(PaladalaTheme.Spacing.m)
-                .paladalaCardSurface(.liquidGlass)
+                .padding(.bottom, PaladalaTheme.Spacing.l)
+                .overlay(alignment: .bottom) { Divider() }
             }
         }
-        .paladalaGlassGroup()
         .accessibilityHidden(true)
     }
 }
@@ -2119,18 +2397,36 @@ private struct RelatedVideoCard: View {
     let video: BiliVideo
     let isNextUp: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.tabletVideoLandscape) private var tabletLandscape
 
     var body: some View {
-        let layout = typeSize.isAccessibilitySize
+        let featured = tabletLandscape && isNextUp
+        let layout = featured || typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: PaladalaTheme.Spacing.s))
             : AnyLayout(HStackLayout(spacing: PaladalaTheme.Spacing.m))
         layout {
             Rectangle()
                 .fill(.clear)
                 .aspectRatio(16.0 / 9, contentMode: .fit)
-                .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : 132)
-                .overlay { ResilientImage(url: video.coverURL, maximumPixelSize: 480) }
-                .clipShape(.rect(cornerRadius: 10))
+                .containerRelativeFrame(.horizontal) { width, _ in
+                    if tabletLandscape {
+                        return featured || typeSize.isAccessibilitySize ? width : min(132, width * 0.36)
+                    }
+                    return typeSize.isAccessibilitySize ? min(480, max(0, width - 32)) : min(172, width * 0.36)
+                }
+                .overlay { ResilientImage(url: video.coverURL, maximumPixelSize: featured ? 900 : 480) }
+                .clipShape(.rect(cornerRadius: featured ? 16 : 10))
+                .overlay(alignment: .topLeading) {
+                    if featured && !typeSize.isAccessibilitySize {
+                        Label("接下來播放", systemImage: "play.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.62), in: Capsule())
+                            .padding(10)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if video.duration > 0 {
                         Text(video.duration.mmss)
@@ -2143,28 +2439,32 @@ private struct RelatedVideoCard: View {
                     }
                 }
             VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.xs) {
-                if isNextUp {
+                if isNextUp && (!featured || typeSize.isAccessibilitySize) {
                     Label("接下來播放", systemImage: "play.fill")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                 }
                 Text(video.title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(featured ? .headline : .subheadline.weight(.semibold))
                     .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                     .multilineTextAlignment(.leading)
-                Text(video.ownerName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Label(video.viewCount.compactCount, systemImage: "play")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                let credits = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                    : AnyLayout(HStackLayout(spacing: 8))
+                credits {
+                    Text(video.ownerName).lineLimit(1)
+                    Label(video.viewCount.compactCount, systemImage: "play.fill")
+                        .imageScale(.small)
+                        .fixedSize()
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(PaladalaTheme.Spacing.s)
-        .paladalaCardSurface(.liquidGlass)
-        .contentShape(.rect(cornerRadius: PaladalaTheme.cardRadius))
+        .padding(.vertical, 2)
+        .padding(.bottom, featured ? 6 : 0)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 }

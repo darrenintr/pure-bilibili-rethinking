@@ -2,167 +2,260 @@ import SwiftUI
 
 struct DynamicFeedView: View {
     let repository: PaladalaRepository
-    /// Optional namespace for the hero / zoom navigation
-    /// transition. Threaded down to attached `VideoCard`s
-    /// inside dynamic posts.
+    var heroNamespace: Namespace.ID?
+    @EnvironmentObject private var authStore: AuthStore
+
+    var body: some View {
+        // An account change must discard the previous timeline, including its
+        // pending requests, scroll position and pagination cursor.
+        DynamicTimeline(repository: repository, heroNamespace: heroNamespace)
+            .id(authStore.activeAccount?.mid)
+            .paladalaTabTitle(.dynamic)
+    }
+}
+
+private struct DynamicTimeline: View {
+    let repository: PaladalaRepository
     let heroNamespace: Namespace.ID?
+    @StateObject private var model: DynamicFeedViewModel
+    @EnvironmentObject private var authStore: AuthStore
     @EnvironmentObject private var router: AppRouter
-    @StateObject private var model = DynamicFeedViewModel()
 
-    private static let cardInsets = EdgeInsets(
-        top: PaladalaTheme.Spacing.s,
-        leading: PaladalaTheme.Spacing.content,
-        bottom: PaladalaTheme.Spacing.s,
-        trailing: PaladalaTheme.Spacing.content
-    )
-
-    init(repository: PaladalaRepository, heroNamespace: Namespace.ID? = nil) {
+    init(repository: PaladalaRepository, heroNamespace: Namespace.ID?) {
         self.repository = repository
         self.heroNamespace = heroNamespace
+        _model = StateObject(wrappedValue: DynamicFeedViewModel(fetch: repository.dynamicFeed))
     }
 
     var body: some View {
         List {
-            if model.isLoading && model.posts.isEmpty {
-                ForEach(0..<5, id: \.self) { _ in
-                    DynamicFeedSkeletonRow()
-                        .listRowInsets(Self.cardInsets)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
-            } else if let error = model.errorMessage {
-                ErrorBanner(message: error)
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-            } else if model.posts.isEmpty {
-                ContentUnavailableView {
-                    Label("暫無動態", systemImage: "rectangle.stack.badge.minus")
-                } description: {
-                    Text("關注 UP 主後，他們的影片、專欄、番劇和開播提醒會出現在這裡。")
-                } actions: {
-                    Button {
-                        Haptics.tap()
-                        Task { await model.load(repository: repository) }
-                    } label: {
-                        Label("重試", systemImage: "arrow.clockwise")
+            if model.posts.isEmpty {
+                if model.phase == .initial || model.phase == .refreshing {
+                    ForEach(0..<3, id: \.self) { _ in
+                        DynamicPostSkeleton()
+                            .timelineRow()
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, PaladalaTheme.Spacing.section)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
             } else {
+                if model.phase == .refreshFailed {
+                    retry("未能更新動態") { await model.refresh() }
+                        .timelineRow()
+                }
+                let authors = DynamicPost.recentAuthors(in: model.posts)
+                if authors.count >= 3 {
+                    DynamicAuthorStrip(authors: authors)
+                        .timelineRow()
+                }
                 ForEach(model.posts) { post in
-                    VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.m) {
-                        HStack(spacing: PaladalaTheme.Spacing.s) {
-                            avatar(post)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(post.author)
-                                    .font(PaladalaTheme.FontRole.cardTitle)
-                                Text(post.timeLabel)
-                                    .font(PaladalaTheme.FontRole.labelMono)
-                                    .foregroundStyle(.secondary)
+                    DynamicPostRow(post: post, repository: repository, heroNamespace: heroNamespace)
+                        .timelineRow()
+                        .onAppear {
+                            if model.phase == .ready, model.posts.isNearEnd(post, within: 5) {
+                                Task { await model.loadMore() }
                             }
                         }
-                        if !post.text.isEmpty {
-                            Text(post.text)
-                                .font(PaladalaTheme.FontRole.bodySmall)
-                        }
-                        if let video = post.attachedVideo {
-                            VideoCard(
-                                video: video,
-                                repository: repository,
-                                heroNamespace: heroNamespace,
-                                action: { router.openVideo(video) }
-                            )
-                            .frame(maxWidth: 360)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(PaladalaTheme.Spacing.content)
-                    .paladalaCardSurface(.liquidGlass)
-                    .listRowInsets(Self.cardInsets)
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                    .onAppear {
-                        if model.posts.isNearEnd(post, within: 5) {
-                            Task { await model.loadMore(repository: repository) }
-                        }
-                    }
                 }
-                if model.isLoadingMore {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                        Spacer()
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                }
+                footer
+                    .timelineRow(separator: false)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .paladalaBackdrop()
-        .paladalaTabTitle(.dynamic)
-        .task { await model.load(repository: repository) }
+        .background(Color(uiColor: .systemBackground))
+        .overlay {
+            if model.posts.isEmpty, model.phase != .initial, model.phase != .refreshing {
+                DynamicFeedPlaceholder(
+                    guest: model.phase == .needsLogin || (model.phase == .ready && !authStore.isLoggedIn),
+                    failed: model.phase == .refreshFailed,
+                    login: { router.isLoginSheetPresented = true },
+                    retry: { Task { await model.refresh() } }
+                )
+            }
+        }
+        .task {
+            if model.phase == .initial { await model.refresh() }
+        }
         .refreshable {
             Haptics.medium()
-            await model.load(repository: repository)
+            await model.refresh()
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     Haptics.tap()
-                    Task { await model.load(repository: repository) }
+                    Task { await model.refresh() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
+                .disabled(model.phase == .refreshing)
                 .accessibilityLabel("重新整理動態")
             }
         }
     }
 
     @ViewBuilder
-    private func avatar(_ post: DynamicPost) -> some View {
-        if let url = post.authorAvatarURL {
-            ResilientImage(url: url, maximumPixelSize: 160)
-                .frame(width: 42, height: 42)
-                .clipShape(Circle())
-                .accessibilityHidden(true)
-        } else {
-            Circle()
-                .fill(Color.accentColor.opacity(0.14))
-                .frame(width: 42, height: 42)
-                .overlay(
-                    Text(String(post.author.prefix(1)))
-                        .font(PaladalaTheme.FontRole.cardTitle)
-                        .foregroundStyle(Color.accentColor)
-                )
-                .accessibilityHidden(true)
+    private var footer: some View {
+        if model.phase == .loadingMore {
+            ProgressView().frame(maxWidth: .infinity)
+        } else if model.phase == .paginationFailed {
+            retry("未能載入更多動態") { await model.loadMore() }
+        } else if model.hasMore && (model.phase == .ready || model.phase == .refreshFailed) {
+            // A page can contain only duplicates. Keep a way to advance
+            // even when no new row can trigger onAppear.
+            Button("載入更多動態") {
+                Task { await model.loadMore() }
+            }
+            .buttonStyle(.borderless)
+            .font(.subheadline)
+            .frame(maxWidth: .infinity)
         }
+    }
+
+    private func retry(_ message: String, action: @escaping @MainActor () async -> Void) -> some View {
+        HStack {
+            Text(message).foregroundStyle(.secondary)
+            Spacer()
+            Button("重試") { Task { await action() } }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+        }
+        .font(.subheadline)
     }
 }
 
-/// Single-row skeleton for the dynamic feed. Avatar + 2 text bars.
-private struct DynamicFeedSkeletonRow: View {
+private extension View {
+    func timelineRow(separator: Bool = true) -> some View {
+        VStack(spacing: 0) {
+            self.padding(.vertical, PaladalaTheme.Spacing.l)
+            if separator { Divider() }
+        }
+        .frame(maxWidth: DynamicPostRow.maxWidth)
+        .frame(maxWidth: .infinity)
+        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+    }
+}
+
+extension DynamicPost {
+    /// First appearance wins, so older pages cannot reorder the shortcuts.
+    static func recentAuthors(in posts: [DynamicPost]) -> [DynamicPost] {
+        var seen = Set<Int64>()
+        var authors: [DynamicPost] = []
+        for post in posts {
+            guard let mid = post.authorMid, mid > 0, seen.insert(mid).inserted else { continue }
+            authors.append(post)
+            if authors.count == 12 { break }
+        }
+        return authors
+    }
+}
+
+private struct DynamicAuthorStrip: View {
+    let authors: [DynamicPost]
+    @EnvironmentObject private var router: AppRouter
+    @ScaledMetric(relativeTo: .caption) private var labelWidth: CGFloat = 64
+
     var body: some View {
-        HStack(alignment: .top, spacing: PaladalaTheme.Spacing.s) {
-            Circle()
-                .fill(PaladalaTheme.SemanticColor.surface)
-                .frame(width: 42, height: 42)
-            VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
-                Capsule()
-                    .fill(PaladalaTheme.SemanticColor.surface)
-                    .frame(width: 120, height: 12)
-                Capsule()
-                    .fill(PaladalaTheme.SemanticColor.surface)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 12)
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: PaladalaTheme.Spacing.m) {
+                ForEach(authors, id: \.authorMid) { post in
+                    Button {
+                        if let mid = post.authorMid { router.openUP(mid: mid) }
+                    } label: {
+                        VStack(spacing: 6) {
+                            DynamicAvatar(post: post, size: 52)
+                                .padding(3)
+                                .overlay {
+                                    Circle().strokeBorder(Color.accentColor.gradient, lineWidth: 1.5)
+                                }
+                            Text(post.author)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(width: max(64, labelWidth))
+                    }
+                    .buttonStyle(PaladalaPressBounceButtonStyle())
+                    .accessibilityLabel("查看\(post.author)的主頁")
+                }
             }
         }
-        .padding(PaladalaTheme.Spacing.content)
-        .paladalaCardSurface(.liquidGlass)
+        .scrollIndicators(.hidden)
+        .scrollClipDisabled()
+    }
+}
+
+private struct DynamicFeedPlaceholder: View {
+    let guest: Bool
+    let failed: Bool
+    let login: () -> Void
+    let retry: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            VStack(spacing: PaladalaTheme.Spacing.xl) {
+                if guest || !failed {
+                    postcard
+                } else {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                }
+                Text(guest ? "登入後查看動態" : failed ? "動態載入失敗" : "暫無動態")
+                    .font(.title2.bold())
+            }
+        } description: {
+            Text(guest ? "在這裡追蹤你關注的 UP 主，看看他們最新的影片和圖文。"
+                 : failed ? "請檢查網絡連線後再試。" : "關注的 UP 主發佈新影片或圖文後，就會在這裡顯示。")
+                .frame(maxWidth: 300)
+        } actions: {
+            Button {
+                Haptics.tap()
+                if guest { login() } else { retry() }
+            } label: {
+                Text(guest ? "登入" : failed ? "重試" : "重新整理")
+                    .font(.headline)
+                    .frame(minWidth: 112)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+        }
+    }
+
+    private var postcard: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color.indigo.opacity(0.16))
+                .rotationEffect(.degrees(-12))
+                .offset(x: -10, y: -3)
+            VStack(alignment: .leading, spacing: 9) {
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(LinearGradient(colors: [.cyan, .blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay {
+                        Image(systemName: "play.fill")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                    }
+                HStack(spacing: 6) {
+                    Circle().fill(.blue.opacity(0.25)).frame(width: 13, height: 13)
+                    Capsule().fill(.secondary.opacity(0.25)).frame(width: 54, height: 6)
+                }
+            }
+            .padding(9)
+            .background(PaladalaTheme.cardBackground, in: .rect(cornerRadius: 16))
+            .shadow(color: .indigo.opacity(0.18), radius: 10, y: 4)
+            .rotationEffect(.degrees(7))
+            .offset(x: 7)
+        }
+        .frame(width: 116, height: 100)
+        .padding(.vertical, 12)
         .accessibilityHidden(true)
     }
+}
+
+#Preview("動態 · 未登入") {
+    DynamicFeedPlaceholder(guest: true, failed: false, login: {}, retry: {})
 }

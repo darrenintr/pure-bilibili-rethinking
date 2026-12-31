@@ -2,43 +2,64 @@ import SwiftUI
 
 @MainActor
 final class DynamicFeedViewModel: ObservableObject {
-    @Published var posts: [DynamicPost] = []
-    @Published var isLoading = false
-    @Published var isLoadingMore = false
-    @Published var hasMore = true
-    @Published var errorMessage: String?
-
-    private var nextOffset = ""
-
-    func load(repository: PaladalaRepository) async {
-        isLoading = true
-        errorMessage = nil
-        nextOffset = ""
-        do {
-            let page = try await repository.dynamicFeed(offset: "")
-            posts = page.items
-            nextOffset = page.nextOffset
-            hasMore = page.hasMore && !page.nextOffset.isEmpty
-        } catch {
-            posts = []
-            hasMore = false
-            errorMessage = "動態載入失敗"
-        }
-        isLoading = false
+    enum Phase {
+        case initial, refreshing, ready, loadingMore, refreshFailed, paginationFailed, needsLogin
     }
 
-    func loadMore(repository: PaladalaRepository) async {
-        guard !isLoading, !isLoadingMore, hasMore, !nextOffset.isEmpty else { return }
-        isLoadingMore = true
-        defer { isLoadingMore = false }
+    @Published private(set) var posts: [DynamicPost] = []
+    @Published private(set) var phase: Phase = .initial
+    private var nextOffset: String?
+    private var generation = GenerationGuard()
+    private let fetch: (String) async throws -> DynamicFeedPage
+
+    var hasMore: Bool { nextOffset != nil }
+
+    init(fetch: @escaping (String) async throws -> DynamicFeedPage) {
+        self.fetch = fetch
+    }
+
+    func refresh() async {
+        // A refresh supersedes an in-flight page, but leaves the old timeline
+        // and its cursor usable if the new request fails.
+        let request = generation.bump()
+        phase = .refreshing
+        await load(offset: "", request: request)
+    }
+
+    func loadMore() async {
+        guard let nextOffset, phase == .ready || phase == .paginationFailed || phase == .refreshFailed else { return }
+        phase = .loadingMore
+        await load(offset: nextOffset, request: generation.current)
+    }
+
+    private func load(offset: String, request: UInt64) async {
         do {
-            let page = try await repository.dynamicFeed(offset: nextOffset)
-            let seen = Set(posts.map(\.id))
-            posts.append(contentsOf: page.items.filter { !seen.contains($0.id) })
-            nextOffset = page.nextOffset
-            hasMore = page.hasMore && !page.nextOffset.isEmpty
+            let page = try await fetch(offset)
+            guard generation.isCurrent(request) else { return }
+            try Task.checkCancellation()
+            if page.needsLogin {
+                posts = []
+                nextOffset = nil
+                phase = .needsLogin
+                return
+            }
+            var seen = offset.isEmpty ? Set<String>() : Set(posts.map(\.id))
+            let items = page.items.filter { seen.insert($0.id).inserted }
+            if offset.isEmpty {
+                posts = items
+            } else {
+                posts.append(contentsOf: items)
+            }
+            nextOffset = page.hasMore && !page.nextOffset.isEmpty && page.nextOffset != offset
+                ? page.nextOffset : nil
+            phase = .ready
         } catch {
-            errorMessage = "動態載入更多失敗"
+            guard generation.isCurrent(request) else { return }
+            if Task.isCancelled || error is CancellationError {
+                phase = posts.isEmpty ? .initial : .ready
+            } else {
+                phase = offset.isEmpty ? .refreshFailed : .paginationFailed
+            }
         }
     }
 }

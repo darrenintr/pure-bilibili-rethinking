@@ -91,6 +91,277 @@ final class PaladalaTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.metrics.lastPath, "/x/web-interface/newlist")
     }
 
+    func test_liveRoomDirectoryDecodesValidRowsAndSendsFilters() async throws {
+        let session = makeStubSession { request in
+            XCTAssertEqual(request.url?.path, "/room/v3/area/getRoomList")
+            XCTAssertEqual(Self.liveRoomQuery("area_id", in: request), "0")
+            XCTAssertEqual(Self.liveRoomQuery("page_size", in: request), "30")
+            if Self.liveRoomQuery("sort_type", in: request) == "online" {
+                XCTAssertEqual(Self.liveRoomQuery("parent_area_id", in: request), "0")
+                XCTAssertEqual(Self.liveRoomQuery("page", in: request), "1")
+                return Self.liveRoomResponse(for: request, body: #"{"code":0,"data":{"list":[{"roomid":1}]}}"#)
+            }
+
+            XCTAssertEqual(Self.liveRoomQuery("sort_type", in: request), "live_time")
+            XCTAssertEqual(Self.liveRoomQuery("parent_area_id", in: request), "9")
+            XCTAssertEqual(Self.liveRoomQuery("page", in: request), "2")
+            let body = """
+            {"code":0,"data":{"has_more":1,"list":[
+                {"roomid":"10","title":"First","uid":"9007199254740993","uname":"Host","online":"120",
+                 "area_name":"Music","parent_id":9,"parent_name":" Bilibili ",
+                 "cover":" ","user_cover":"//img.example/cover.jpg","face":"http://img.example/avatar.jpg"},
+                null, 17, {"title":"Missing ID"}, {"roomid":0}, {"roomid":"1:23"},
+                {"roomid":10,"title":"Duplicate"},
+                {"roomid":11,"title":"Second","uid":-1,"area_v2_parent_id":"3","area_v2_parent_name":"Games",
+                 "cover":"relative.jpg","face":" "}
+            ]}}
+            """
+            return Self.liveRoomResponse(for: request, body: body)
+        }
+        defer { session.invalidateAndCancel() }
+
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        let home = try await repository.liveRooms()
+        XCTAssertEqual(home.map(\.id), [1])
+
+        let page = try await repository.liveRoomsPage(parentAreaID: 9, sort: .latest, page: 2)
+        XCTAssertEqual(page.rooms.map(\.id), [10, 11])
+        XCTAssertTrue(page.hasMore)
+        let first = try XCTUnwrap(page.rooms.first)
+        XCTAssertEqual(first.title, "First")
+        XCTAssertEqual(first.hostID, 9_007_199_254_740_993)
+        XCTAssertEqual(first.hostName, "Host")
+        XCTAssertEqual(first.viewerCount, 120)
+        XCTAssertEqual(first.areaName, "Music")
+        XCTAssertEqual(first.parentArea, LiveArea(id: 9, name: "Bilibili"))
+        XCTAssertEqual(first.coverURL?.absoluteString, "https://img.example/cover.jpg")
+        XCTAssertEqual(first.hostAvatarURL?.absoluteString, "https://img.example/avatar.jpg")
+        let second = try XCTUnwrap(page.rooms.last)
+        XCTAssertEqual(second.parentArea, LiveArea(id: 3, name: "Games"))
+        XCTAssertNil(second.coverURL)
+        XCTAssertNil(second.hostAvatarURL)
+        XCTAssertNil(second.hostID)
+    }
+
+    func test_liveRoomStreamDistinguishesFLVOnlyFromNoSignal() async throws {
+        let session = makeStubSession { request in
+            let body: String
+            if Self.liveRoomQuery("room_id", in: request) == "1" {
+                body = """
+                {"code":0,"data":{"playurl_info":{"playurl":{"stream":[
+                    {"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[
+                        {"codec_name":"avc","current_qn":250,"accept_qn":[250,80],"base_url":"/live.flv",
+                         "url_info":[{"host":"https://stream.example","extra":""}]}
+                    ]}]}
+                ]}}}}
+                """
+            } else {
+                body = #"{"code":0,"data":{"playurl_info":null}}"#
+            }
+            return Self.liveRoomResponse(for: request, body: body)
+        }
+        defer { session.invalidateAndCancel() }
+        let client = BilibiliAPIClient(session: session)
+        let flvOnly = try await client.livePlaybackURL(roomID: 1)
+        XCTAssertEqual(flvOnly.flvURL?.absoluteString, "https://stream.example/live.flv")
+        XCTAssertNil(flvOnly.hlsURL)
+        XCTAssertTrue(flvOnly.acceptQn.isEmpty)
+        let unavailable = try await client.livePlaybackURL(roomID: 2)
+        XCTAssertNil(unavailable.hlsURL)
+        XCTAssertNil(unavailable.flvURL)
+    }
+
+    func test_liveRoomDirectoryUsesWireCountWhenPaginationFlagIsMissing() async throws {
+        let session = makeStubSession { request in
+            let room = #"{"roomid":7}"#
+            let rows = ([room] + Array(repeating: "null", count: 29)).joined(separator: ",")
+            let hasMore = Self.liveRoomQuery("page", in: request) == "2" ? #", "has_more": false"# : ""
+            let body = #"{"code":0,"data":{"list":[\#(rows)]\#(hasMore)}}"#
+            return Self.liveRoomResponse(for: request, body: body)
+        }
+        defer { session.invalidateAndCancel() }
+
+        let client = BilibiliAPIClient(session: session)
+        let first = try await client.liveRoomsPage()
+        let second = try await client.liveRoomsPage(page: 2)
+        XCTAssertEqual(first.rooms.map(\.id), [7])
+        XCTAssertTrue(first.hasMore)
+        XCTAssertFalse(second.hasMore)
+    }
+
+    @MainActor
+    func test_liveRoomDirectoryPreservesListsOnErrorsAndKeepsUnfilteredAreas() async throws {
+        let session = makeStubSession { request in
+            let query = (
+                Self.liveRoomQuery("page", in: request),
+                Self.liveRoomQuery("parent_area_id", in: request),
+                Self.liveRoomQuery("sort_type", in: request)
+            )
+            let body: String
+            switch (StubURLProtocol.metrics.started, query) {
+            case (1, ("1", "0", "online")):
+                body = #"{"code":0,"data":{"has_more":true,"list":[{"roomid":1,"parent_id":7,"parent_name":"Music"},{"roomid":2,"parent_id":7,"parent_name":"Music"},{"roomid":3,"parent_id":4,"parent_name":"Games"}]}}"#
+            case (2, ("2", "0", "online")), (4, ("1", "0", "online")):
+                throw URLError(.timedOut)
+            case (3, ("2", "0", "online")):
+                body = #"{"code":0,"data":{"has_more":false,"list":[{"roomid":3},{"roomid":4,"parent_id":8,"parent_name":"Chatting"}]}}"#
+            case (5, ("1", "4", "online")):
+                body = #"{"code":0,"data":{"list":[{"roomid":5,"parent_id":4,"parent_name":"Games"}]}}"#
+            case (6, ("1", "0", "live_time")):
+                body = #"{"code":0,"data":{"list":[{"roomid":6,"parent_id":3,"parent_name":"Other"}]}}"#
+            default:
+                XCTFail("Unexpected live directory request \(query)")
+                return Self.response(statusCode: 404, for: request)
+            }
+            return Self.liveRoomResponse(for: request, body: body)
+        }
+        defer { session.invalidateAndCancel() }
+
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        let model = LiveViewModel()
+        XCTAssertFalse(model.didLoad)
+        await model.load(repository: repository)
+        XCTAssertTrue(model.didLoad)
+        XCTAssertTrue(model.hasMore)
+        XCTAssertEqual(model.rooms.map(\.id), [1, 2, 3])
+        XCTAssertEqual(model.areas.map(\.id), [7, 4])
+
+        await model.loadMore(repository: repository)
+        XCTAssertNotNil(model.paginationError)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.hasMore)
+        XCTAssertEqual(model.rooms.map(\.id), [1, 2, 3])
+
+        await model.loadMore(repository: repository)
+        XCTAssertNil(model.paginationError)
+        XCTAssertFalse(model.hasMore)
+        XCTAssertEqual(model.rooms.map(\.id), [1, 2, 3, 4])
+        XCTAssertEqual(model.areas.map(\.id), [7, 4, 8])
+
+        await model.load(repository: repository)
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(model.rooms.map(\.id), [1, 2, 3, 4])
+        XCTAssertEqual(model.areas.map(\.id), [7, 4, 8])
+
+        let games = try XCTUnwrap(model.areas.first { $0.id == 4 })
+        model.select(area: games)
+        XCTAssertTrue(model.rooms.isEmpty)
+        XCTAssertFalse(model.didLoad)
+        XCTAssertNil(model.errorMessage)
+        await model.load(repository: repository)
+        XCTAssertEqual(model.rooms.map(\.id), [5])
+        XCTAssertEqual(model.areas.map(\.id), [7, 4, 8])
+
+        model.select(area: nil)
+        model.select(sort: .latest)
+        XCTAssertFalse(model.didLoad)
+        await model.load(repository: repository)
+        XCTAssertEqual(model.rooms.map(\.id), [6])
+        XCTAssertEqual(model.areas.map(\.id), [7, 4, 8])
+    }
+
+    @MainActor
+    func test_liveRoomDirectoryIgnoresStaleAndCancelledLoads() async throws {
+        let releaseOldRequest = DispatchSemaphore(value: 0)
+        let session = makeStubSession { request in
+            switch Self.liveRoomQuery("sort_type", in: request) {
+            case "online":
+                _ = releaseOldRequest.wait(timeout: .now() + 5)
+                return Self.liveRoomResponse(for: request, body: #"{"code":0,"data":{"list":[{"roomid":1}]}}"#)
+            case "live_time":
+                return Self.liveRoomResponse(for: request, body: #"{"code":0,"data":{"list":[{"roomid":2}]}}"#)
+            default:
+                return Self.response(statusCode: 404, for: request)
+            }
+        }
+        defer {
+            releaseOldRequest.signal()
+            session.invalidateAndCancel()
+        }
+
+        let repository = PaladalaRepository(apiClient: BilibiliAPIClient(session: session))
+        let model = LiveViewModel()
+        let old = Task { await model.load(repository: repository) }
+        for _ in 0..<100 where StubURLProtocol.metrics.started < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(StubURLProtocol.metrics.started, 1)
+        XCTAssertTrue(model.isLoading)
+        model.select(sort: .latest)
+        await model.load(repository: repository)
+        releaseOldRequest.signal()
+        await old.value
+        XCTAssertEqual(model.rooms.map(\.id), [2])
+
+        model.select(sort: .popular)
+        let cancelled = Task { await model.load(repository: repository) }
+        for _ in 0..<100 where StubURLProtocol.metrics.started < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(StubURLProtocol.metrics.started, 3)
+        cancelled.cancel()
+        releaseOldRequest.signal()
+        await cancelled.value
+        XCTAssertTrue(model.rooms.isEmpty)
+        XCTAssertFalse(model.isLoading)
+        XCTAssertFalse(model.didLoad)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    private static func liveRoomQuery(_ name: String, in request: URLRequest) -> String? {
+        guard let url = request.url else { return nil }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .first { $0.name == name }?.value
+    }
+
+    private static func liveRoomResponse(for request: URLRequest, body: String) -> (HTTPURLResponse, Data) {
+        let (response, _) = response(statusCode: 200, for: request)
+        return (response, Data(body.utf8))
+    }
+
+    func test_videoDTOMapsOwnerFaceToHTTPS() throws {
+        let expected = URL(string: "https://i0.hdslb.com/avatar.jpg")
+        for face in ["https://i0.hdslb.com/avatar.jpg", "http://i0.hdslb.com/avatar.jpg", "//i0.hdslb.com/avatar.jpg"] {
+            let data = Data(#"{"owner":{"mid":42,"name":"Creator","face":"\#(face)"}}"#.utf8)
+            let video = try JSONDecoder().decode(VideoDTO.self, from: data).model
+
+            XCTAssertEqual(video.ownerFaceURL, expected, face)
+            XCTAssertEqual(video.ownerMid, 42)
+            XCTAssertEqual(video.ownerName, "Creator")
+        }
+    }
+
+    func test_videoDTOIgnoresMissingAndInvalidOwnerFaces() throws {
+        for payload in [
+            #"{}"#,
+            #"{"owner":{}}"#,
+            #"{"owner":{"face":null}}"#,
+            #"{"owner":{"face":""}}"#,
+            #"{"owner":{"face":42}}"#,
+            #"{"owner":{"face":"avatar.jpg"}}"#,
+            #"{"owner":{"face":"https:///avatar.jpg"}}"#,
+            #"{"owner":{"face":"file:///avatar.jpg"}}"#,
+        ] {
+            let video = try JSONDecoder().decode(VideoDTO.self, from: Data(payload.utf8)).model
+
+            XCTAssertNil(video.ownerFaceURL, payload)
+        }
+    }
+
+    func test_storedVideoWithoutOwnerFaceStillDecodes() throws {
+        let data = Data("""
+        {
+            "bvid":"BV1fixture", "aid":42, "cid":1, "title":"Fixture", "ownerName":"Creator",
+            "duration":30, "viewCount":1, "danmakuCount":0, "likeCount":0, "replyCount":0,
+            "description":"", "ownerMid":42
+        }
+        """.utf8)
+        let video = try JSONDecoder().decode(BiliVideo.self, from: data)
+
+        XCTAssertNil(video.ownerFaceURL)
+        XCTAssertEqual(video.ownerName, "Creator")
+    }
+
     func testPrewarmAndConcurrentFeedRequestsShareOneNavigationFetch() async throws {
         let session = makeStubSession(delay: 0.1) { request in
             if request.url?.path == "/x/web-interface/nav" {

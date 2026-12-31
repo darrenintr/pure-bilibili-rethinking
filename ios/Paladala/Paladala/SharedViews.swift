@@ -159,7 +159,7 @@ struct VideoCard: View {
 /// introduced in iOS 18). On iOS 17 the modifier is a no-op and
 /// the destination `VideoDetailView` falls back to the system
 /// cross-fade.
-private struct HeroSourceModifier: ViewModifier {
+struct HeroSourceModifier: ViewModifier {
     let videoID: String
     let namespace: Namespace.ID?
 
@@ -188,57 +188,6 @@ private struct VideoContextMenuIfAvailable: ViewModifier {
     }
 }
 
-struct LiveRoomCard: View {
-    let room: BiliLiveRoom
-
-    @EnvironmentObject private var router: AppRouter
-
-    var body: some View {
-        Button {
-            Haptics.tap()
-            router.openLive(room)
-        } label: {
-            VStack(alignment: .leading, spacing: 0) {
-                Rectangle()
-                    .fill(.clear)
-                    .aspectRatio(16 / 10, contentMode: .fit)
-                    .overlay { FeedCoverImage(url: room.coverURL) }
-                    .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: .continuous))
-                    .overlay(alignment: .topLeading) {
-                        Text("直播中")
-                            .font(PaladalaTheme.FontRole.badge)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, PaladalaTheme.Spacing.s)
-                            .padding(.vertical, PaladalaTheme.Spacing.xs)
-                            .background(.red, in: Capsule())
-                            .padding(PaladalaTheme.Spacing.s)
-                    }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(room.title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .topLeading)
-                    Text("\(room.hostName) · \(room.areaName)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Label("\(room.viewerCount.compactCount) 人觀看", systemImage: "person.2")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(PaladalaTheme.Spacing.m)
-            }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .paladalaCardSurface(.liquidGlass)
-            .contentShape(Rectangle())
-        }
-        .frame(maxWidth: .infinity)
-        .buttonStyle(PaladalaPressBounceButtonStyle())
-    }
-}
-
 struct CoverImage: View {
     let url: URL?
 
@@ -248,7 +197,7 @@ struct CoverImage: View {
 }
 
 /// Used inside the card's fixed cover box, whose layout does not depend on the image.
-private struct FeedCoverImage: View {
+struct FeedCoverImage: View {
     let url: URL?
     @Environment(\.displayScale) private var displayScale
 
@@ -265,6 +214,8 @@ struct ResilientImage: View {
     let url: URL?
     var maximumPixelSize: Int = 720
     var fillSize: CoverImagePipeline.FillSize? = nil
+    var placeholderInitial: String? = nil
+    var contentMode: ContentMode = .fill
 
     private struct Resolution {
         let request: CoverImagePipeline.Request
@@ -285,12 +236,19 @@ struct ResilientImage: View {
 
         ZStack {
             Rectangle()
-                .fill(Color(uiColor: .tertiarySystemGroupedBackground))
+                .fill(contentMode == .fit ? .clear : Color(uiColor: .tertiarySystemGroupedBackground))
             if let image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .aspectRatio(contentMode: contentMode)
                     .clipped()
+            } else if let placeholderInitial {
+                Color.accentColor.opacity(0.12)
+                Text(placeholderInitial)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .foregroundStyle(Color.accentColor)
             } else if !hasDisappeared && (request == nil || current != nil) {
                 Image(systemName: "photo")
                     .font(.title3)

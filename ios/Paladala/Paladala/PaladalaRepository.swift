@@ -202,6 +202,10 @@ final class PaladalaRepository: ObservableObject, @unchecked Sendable {
         try await apiClient.liveRooms()
     }
 
+    func liveRoomsPage(parentAreaID: Int?, sort: LiveSort, page: Int) async throws -> LiveRoomsPage {
+        try await apiClient.liveRoomsPage(parentAreaID: parentAreaID, sort: sort, page: page)
+    }
+
     // MARK: - Music
 
     /// Fetch a page of the 音乐 region feed. The repository is a

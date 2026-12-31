@@ -33,7 +33,10 @@
 		FA00000000000000000000B2 /* BangumiHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA00000000000000000000F2 /* BangumiHomeView.swift */; };
 		10000000000000000000010A /* VideoDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10000000000000000000020A /* VideoDetailView.swift */; };
 		10000000000000000000010B /* DynamicFeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10000000000000000000020B /* DynamicFeedView.swift */; };
+		329DFD41DB7298517F4B354D /* DynamicPostRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B37A4020CEF5A3593C8782DA /* DynamicPostRow.swift */; };
 		10000000000000000000010C /* LiveRoomsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10000000000000000000020C /* LiveRoomsView.swift */; };
+		6D4600000000000000000101 /* LiveRoomCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D4600000000000000000201 /* LiveRoomCard.swift */; };
+		6D4600000000000000000102 /* LivePlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D4600000000000000000202 /* LivePlayerView.swift */; };
 		300000000000000000000001 /* CDNManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000002 /* CDNManager.swift */; };
 		300000000000000000000003 /* CDNSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000004 /* CDNSettingsView.swift */; };
 		300000000000000000000005 /* CDNAkamProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000006 /* CDNAkamProbe.swift */; };
@@ -122,6 +125,7 @@
 		7E5C0A000000000000000011 /* FeedCacheWarmerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000012 /* FeedCacheWarmerTests.swift */; };
 		7E5C0A000000000000000013 /* LazyTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000014 /* LazyTab.swift */; };
 		7E5C0A000000000000000015 /* LazyTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000016 /* LazyTabTests.swift */; };
+		AACCF7752C6E6E8B420188C7 /* DynamicFeedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 687759EC5394D7681F96B449 /* DynamicFeedTests.swift */; };
 		7E5C0A000000000000000017 /* PaladalaBackdropTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000018 /* PaladalaBackdropTests.swift */; };
 		7E5C0A000000000000000019 /* LaunchMetricsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000020 /* LaunchMetricsTests.swift */; };
 		7E5C0A000000000000000021 /* AppVersionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E5C0A000000000000000022 /* AppVersionTests.swift */; };
@@ -172,7 +176,10 @@
 		FA00000000000000000000F2 /* BangumiHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BangumiHomeView.swift; sourceTree = "<group>"; };
 		10000000000000000000020A /* VideoDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoDetailView.swift; sourceTree = "<group>"; };
 		10000000000000000000020B /* DynamicFeedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DynamicFeedView.swift; sourceTree = "<group>"; };
+		B37A4020CEF5A3593C8782DA /* DynamicPostRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DynamicPostRow.swift; sourceTree = "<group>"; };
 		10000000000000000000020C /* LiveRoomsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRoomsView.swift; sourceTree = "<group>"; };
+		6D4600000000000000000201 /* LiveRoomCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRoomCard.swift; sourceTree = "<group>"; };
+		6D4600000000000000000202 /* LivePlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePlayerView.swift; sourceTree = "<group>"; };
 		300000000000000000000002 /* CDNManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CDNManager.swift; sourceTree = "<group>"; };
 		300000000000000000000004 /* CDNSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CDNSettingsView.swift; sourceTree = "<group>"; };
 		300000000000000000000006 /* CDNAkamProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CDNAkamProbe.swift; sourceTree = "<group>"; };
@@ -265,6 +272,7 @@
 		7E5C0A000000000000000012 /* FeedCacheWarmerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedCacheWarmerTests.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000014 /* LazyTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LazyTab.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000016 /* LazyTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LazyTabTests.swift; sourceTree = "<group>"; };
+		687759EC5394D7681F96B449 /* DynamicFeedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DynamicFeedTests.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000018 /* PaladalaBackdropTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaladalaBackdropTests.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000020 /* LaunchMetricsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchMetricsTests.swift; sourceTree = "<group>"; };
 		7E5C0A000000000000000022 /* AppVersionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppVersionTests.swift; sourceTree = "<group>"; };
@@ -357,7 +365,10 @@
 				FA00000000000000000000F2 /* BangumiHomeView.swift */,
 				10000000000000000000020A /* VideoDetailView.swift */,
 				10000000000000000000020B /* DynamicFeedView.swift */,
+				B37A4020CEF5A3593C8782DA /* DynamicPostRow.swift */,
 				10000000000000000000020C /* LiveRoomsView.swift */,
+				6D4600000000000000000201 /* LiveRoomCard.swift */,
+				6D4600000000000000000202 /* LivePlayerView.swift */,
 				10000000000000000000020D /* ProfileSettingsView.swift */,
 				300000000000000000000002 /* CDNManager.swift */,
 				300000000000000000000004 /* CDNSettingsView.swift */,
@@ -544,6 +555,7 @@
 				B70000000000000000000003 /* BTRPlaybackTests.swift */,
 				7E5C0A000000000000000012 /* FeedCacheWarmerTests.swift */,
 				7E5C0A000000000000000016 /* LazyTabTests.swift */,
+				687759EC5394D7681F96B449 /* DynamicFeedTests.swift */,
 				7E5C0A000000000000000018 /* PaladalaBackdropTests.swift */,
 				7E5C0A000000000000000020 /* LaunchMetricsTests.swift */,
 				7E5C0A000000000000000022 /* AppVersionTests.swift */,
@@ -793,7 +805,10 @@
 				FA00000000000000000000B2 /* BangumiHomeView.swift in Sources */,
 				10000000000000000000010A /* VideoDetailView.swift in Sources */,
 				10000000000000000000010B /* DynamicFeedView.swift in Sources */,
+				329DFD41DB7298517F4B354D /* DynamicPostRow.swift in Sources */,
 				10000000000000000000010C /* LiveRoomsView.swift in Sources */,
+				6D4600000000000000000101 /* LiveRoomCard.swift in Sources */,
+				6D4600000000000000000102 /* LivePlayerView.swift in Sources */,
 				300000000000000000000001 /* CDNManager.swift in Sources */,
 				300000000000000000000003 /* CDNSettingsView.swift in Sources */,
 				300000000000000000000005 /* CDNAkamProbe.swift in Sources */,
@@ -903,6 +918,7 @@
 				B70000000000000000000013 /* BTRPlaybackTests.swift in Sources */,
 				7E5C0A000000000000000011 /* FeedCacheWarmerTests.swift in Sources */,
 				7E5C0A000000000000000015 /* LazyTabTests.swift in Sources */,
+				AACCF7752C6E6E8B420188C7 /* DynamicFeedTests.swift in Sources */,
 				7E5C0A000000000000000017 /* PaladalaBackdropTests.swift in Sources */,
 				7E5C0A000000000000000019 /* LaunchMetricsTests.swift in Sources */,
 				7E5C0A000000000000000021 /* AppVersionTests.swift in Sources */,

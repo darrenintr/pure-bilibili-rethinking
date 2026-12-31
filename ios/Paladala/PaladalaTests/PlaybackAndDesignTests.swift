@@ -35,10 +35,10 @@ final class PlaybackAndDesignTests: XCTestCase {
     func testInlinePlayerFollowsMediaAndReservesReadingSpace() {
         let phone = CGSize(width: 390, height: 660)
         func layout(_ aspect: CGFloat) -> VideoDetailLayout {
-            VideoDetailLayout(viewport: phone, aspectRatio: aspect, regularWidth: false)
+            VideoDetailLayout(viewport: phone, aspectRatio: aspect, regularWidth: false, displayScale: 2)
         }
-        XCTAssertEqual(layout(16.0 / 9).playerHeight, 219.375, accuracy: 0.5)
-        XCTAssertEqual(layout(4.0 / 3).playerHeight, 292.5, accuracy: 0.5)
+        XCTAssertEqual(layout(16.0 / 9).playerHeight, 218.25, accuracy: 0.5)
+        XCTAssertEqual(layout(4.0 / 3).playerHeight, 291, accuracy: 0.5)
         XCTAssertEqual(layout(.nan).playerHeight, layout(16.0 / 9).playerHeight)
         let portrait = layout(9.0 / 16)
         XCTAssertGreaterThan(portrait.playerHeight, layout(4.0 / 3).playerHeight)
@@ -46,30 +46,88 @@ final class PlaybackAndDesignTests: XCTestCase {
         XCTAssertEqual(portrait.panelWidth, 0)
         XCTAssertEqual(portrait.columnWidth, phone.width)
         let keyboard = VideoDetailLayout(viewport: CGSize(width: 320, height: 310),
-                                         aspectRatio: 9.0 / 16, regularWidth: false)
+                                         aspectRatio: 9.0 / 16, regularWidth: false, displayScale: 2)
         XCTAssertLessThanOrEqual(keyboard.playerHeight, 98)
+    }
+
+    func testPhoneAndPortraitPlayerKeepTwoPhysicalPixelsOnEachSide() {
+        for scale: CGFloat in [1, 2, 3] {
+            for viewport in [CGSize(width: 390, height: 660), CGSize(width: 820, height: 980),
+                             CGSize(width: 1024, height: 1300)] {
+                let layout = VideoDetailLayout(viewport: viewport, aspectRatio: 16.0 / 9,
+                                               regularWidth: viewport.width >= 820, displayScale: scale)
+                let edgePixels = (layout.columnWidth - layout.playerWidth) * scale / 2
+                XCTAssertEqual(edgePixels, 2, accuracy: 0.001)
+                XCTAssertEqual(layout.playerHeight, layout.playerWidth * 9 / 16, accuracy: 0.01)
+            }
+        }
+    }
+
+    func testLandscapeTabletKeepsPlayerMarginsWhenKeyboardOpens() {
+        for height: CGFloat in [790, 440] {
+            let layout = VideoDetailLayout(viewport: CGSize(width: 1194, height: height),
+                                           aspectRatio: 16.0 / 9, regularWidth: true, displayScale: 2)
+            XCTAssertEqual(layout.playerInset, 24)
+            XCTAssertEqual(layout.playerWidth, layout.columnWidth - 2 * layout.playerInset)
+        }
     }
 
     func testInlinePlayerFitsLandscapeAndResizableTabletWindows() {
         let landscape = VideoDetailLayout(viewport: CGSize(width: 750, height: 265),
-                                          aspectRatio: 16.0 / 9, regularWidth: false)
+                                          aspectRatio: 16.0 / 9, regularWidth: false, displayScale: 2)
         XCTAssertEqual(landscape.playerHeight, 265)
         XCTAssertEqual(landscape.columnWidth + landscape.panelWidth, 750)
         XCTAssertGreaterThanOrEqual(landscape.panelWidth, 300)
         XCTAssertFalse(landscape.showsInfoBelowPlayer)
         let portraitClip = VideoDetailLayout(viewport: CGSize(width: 750, height: 265),
-                                             aspectRatio: 9.0 / 16, regularWidth: false)
+                                             aspectRatio: 9.0 / 16, regularWidth: false, displayScale: 2)
         XCTAssertGreaterThan(portraitClip.panelWidth, landscape.panelWidth)
         XCTAssertGreaterThan(portraitClip.columnWidth, portraitClip.panelWidth)
         let tablet = VideoDetailLayout(viewport: CGSize(width: 1194, height: 740),
-                                       aspectRatio: 9.0 / 16, regularWidth: true)
+                                       aspectRatio: 9.0 / 16, regularWidth: true, displayScale: 2)
         XCTAssertTrue(tablet.showsInfoBelowPlayer)
         XCTAssertEqual(tablet.columnWidth + tablet.panelWidth, 1194)
         XCTAssertGreaterThan(tablet.columnWidth, tablet.panelWidth)
         XCTAssertLessThan(tablet.playerHeight, 740)
         let narrow = VideoDetailLayout(viewport: CGSize(width: 600, height: 780),
-                                       aspectRatio: 16.0 / 9, regularWidth: true)
+                                       aspectRatio: 16.0 / 9, regularWidth: true, displayScale: 2)
         XCTAssertEqual(narrow.panelWidth, 0)
+    }
+
+    func testLandscapeTabletBalancesPlayerSidebarAndMargins() {
+        for viewport in [CGSize(width: 900, height: 560), CGSize(width: 1080, height: 750),
+                         CGSize(width: 1194, height: 790), CGSize(width: 1366, height: 945)] {
+            let layout = VideoDetailLayout(viewport: viewport, aspectRatio: 16.0 / 9, regularWidth: true, displayScale: 2)
+            XCTAssertTrue(layout.tabletLandscape)
+            XCTAssertEqual(layout.playerInset, viewport.width < 1100 ? 18 : 24)
+            XCTAssertEqual(layout.columnWidth + layout.panelWidth, viewport.width)
+            let thumbnailWidth = layout.panelWidth - layout.playerInset
+            XCTAssertEqual(layout.playerWidth + thumbnailWidth + 3 * layout.playerInset, viewport.width)
+            XCTAssertGreaterThan(layout.playerWidth, 1.7 * thumbnailWidth)
+            XCTAssertGreaterThanOrEqual(thumbnailWidth, 300)
+            XCTAssertEqual(layout.playerHeight, layout.playerWidth * 9 / 16, accuracy: 0.5)
+            XCTAssertGreaterThanOrEqual(viewport.height - layout.topInset - layout.playerHeight, 180)
+        }
+        for viewport in [CGSize(width: 810, height: 1080), CGSize(width: 1024, height: 1300),
+                         CGSize(width: 1024, height: 440)] {
+            let layout = VideoDetailLayout(viewport: viewport, aspectRatio: 16.0 / 9, regularWidth: true, displayScale: 2)
+            XCTAssertFalse(layout.tabletLandscape)
+            XCTAssertEqual(layout.columnWidth + layout.panelWidth, viewport.width)
+        }
+    }
+
+    func testVideoSectionsRespectSelectionAcrossSidebarAndKeyboardLayouts() {
+        func section(_ selected: VideoDetailSection?, info: Bool, fallback: Bool) -> VideoDetailSection {
+            VideoDetailSection.visible(selection: selected, includesInfo: info, preferComments: fallback)
+        }
+        XCTAssertEqual(section(nil, info: true, fallback: true), .info)
+        XCTAssertEqual(section(nil, info: false, fallback: false), .recommendations)
+        XCTAssertEqual(section(.info, info: false, fallback: true), .comments)
+        XCTAssertEqual(section(nil, info: false, fallback: true), .comments)
+        for info in [true, false] {
+            XCTAssertEqual(section(.recommendations, info: info, fallback: true), .recommendations)
+            XCTAssertEqual(section(.comments, info: info, fallback: false), .comments)
+        }
     }
 
     func testAnUnknownTimelineCannotReportVideoCompletion() {
@@ -361,10 +419,11 @@ final class PlaybackAndDesignTests: XCTestCase {
         let window = UIWindow(windowScene: scene)
         let router = AppRouter()
         let auth = AuthStore()
-        func content(width: CGFloat? = nil) -> some View {
+        func content(width: CGFloat? = nil, height: CGFloat? = nil) -> some View {
             VideoDetailView(video: video, repository: repository)
                 .environmentObject(router).environmentObject(auth).environmentObject(store)
-                .frame(width: width)
+                .frame(width: width, height: height)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         }
         let host = UIHostingController(rootView: content())
         window.rootViewController = host
@@ -393,13 +452,24 @@ final class PlaybackAndDesignTests: XCTestCase {
         if UIDevice.current.userInterfaceIdiom == .pad {
             // Windowed iPad scenes need not accept an orientation request.
             // Resize the hosted detail across the real split threshold.
+            let scale = window.traitCollection.displayScale
             host.rootView = content(width: 820)
-            try await waitUntil { abs(native.view.bounds.width - 820) < 2 }
+            try await waitUntil { abs(native.view.bounds.width - (820 - 4 / scale)) < 0.5 }
             host.rootView = content(width: 1024)
             let split = VideoDetailLayout(viewport: CGSize(width: 1024, height: window.bounds.height),
-                                          aspectRatio: 16.0 / 9, regularWidth: true)
+                                          aspectRatio: 16.0 / 9, regularWidth: true, displayScale: scale)
             XCTAssertGreaterThan(split.panelWidth, 0)
-            try await waitUntil { abs(native.view.bounds.width - split.columnWidth) < 2 }
+            try await waitUntil { abs(native.view.bounds.width - split.playerWidth) < 0.5 }
+            let tablet = VideoDetailLayout(viewport: CGSize(width: 1080, height: 750),
+                                           aspectRatio: 16.0 / 9, regularWidth: true, displayScale: scale)
+            host.rootView = content(width: 1080, height: 750)
+            try await waitUntil { abs(native.view.bounds.width - tablet.playerWidth) < 0.5 }
+            let frame = native.view.convert(native.view.bounds, to: host.view)
+            let leading = host.view.safeAreaInsets.left
+            let leftMargin = frame.minX - leading
+            let gapToRecommendations = leading + tablet.columnWidth - frame.maxX
+            XCTAssertEqual(leftMargin, tablet.playerInset, accuracy: 0.25)
+            XCTAssertEqual(leftMargin, gapToRecommendations, accuracy: 0.25)
             host.rootView = content()
         } else {
             let wasPortrait = window.bounds.height > window.bounds.width

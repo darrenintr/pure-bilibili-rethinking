@@ -1196,6 +1196,7 @@ struct VideoDTO: Decodable, Sendable {
     /// resulting `BiliVideo` so the AI 视频总结 endpoint can send
     /// the required `up_mid` query parameter.
     let ownerMid: Int64
+    let ownerFaceURL: URL?
     /// Upstream card type from recommendation feeds (`av`, `ad`,
     /// `live`, `bangumi`, …). `nil` on endpoints that don't emit
     /// it (popular, search) — those pass the filter unchanged.
@@ -1219,7 +1220,8 @@ struct VideoDTO: Decodable, Sendable {
             shareCount: shareCount,
             publishDate: publishDate,
             description: description,
-            ownerMid: ownerMid
+            ownerMid: ownerMid,
+            ownerFaceURL: ownerFaceURL
         )
     }
 
@@ -1262,6 +1264,12 @@ struct VideoDTO: Decodable, Sendable {
             ?? args?.decodeInt64(keys: ["up_mid"])
             ?? container.decodeInt64(keys: ["mid"])
             ?? 0
+        if let face = owner?.decodeString(keys: ["face"])?.httpsURL,
+           face.scheme?.lowercased() == "https", let host = face.host, !host.isEmpty {
+            ownerFaceURL = face
+        } else {
+            ownerFaceURL = nil
+        }
 
         let stat = try? container.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("stat"))
         viewCount = stat?.decodeInt(keys: ["view", "view_count"]) ?? container.decodeInt(keys: ["play"]) ?? 0

@@ -4,19 +4,33 @@ import Foundation
 
 extension BilibiliAPIClient {
     func liveRooms() async throws -> [BiliLiveRoom] {
+        try await liveRoomsPage().rooms
+    }
+
+    func liveRoomsPage(
+        parentAreaID: Int? = nil,
+        sort: LiveSort = .popular,
+        page: Int = 1
+    ) async throws -> LiveRoomsPage {
+        let pageSize = 30
         let payload: APIResponse<LiveRoomPayload> = try await get(
             baseURL: liveBaseURL,
             path: "/room/v3/area/getRoomList",
             queryItems: [
-                URLQueryItem(name: "parent_area_id", value: "0"),
+                URLQueryItem(name: "parent_area_id", value: String(parentAreaID ?? 0)),
                 URLQueryItem(name: "area_id", value: "0"),
-                URLQueryItem(name: "page_size", value: "30"),
-                URLQueryItem(name: "sort_type", value: "online"),
-                URLQueryItem(name: "page", value: "1")
+                URLQueryItem(name: "page_size", value: String(pageSize)),
+                URLQueryItem(name: "sort_type", value: sort.rawValue),
+                URLQueryItem(name: "page", value: String(page))
             ]
         )
         try payload.requireOK()
-        return payload.value?.list.map(\.model) ?? []
+        guard let data = payload.value else {
+            return LiveRoomsPage(rooms: [], hasMore: false)
+        }
+        var seen = Set<Int>()
+        let rooms = data.rooms.filter { seen.insert($0.id).inserted }
+        return LiveRoomsPage(rooms: rooms, hasMore: data.hasMore ?? (data.receivedCount >= pageSize))
     }
 
     /// Fetch the playable stream URLs for a live room. The endpoint
@@ -79,7 +93,8 @@ extension BilibiliAPIClient {
                 || stream.protocolName == "https_flv"
                 || stream.protocolName == "rtmp_flv"
                 || stream.protocolName == "rtmp_flv_h265"
-            guard isHLS || isFLV else { continue }
+            let isHTTPStream = stream.protocolName == "http_stream"
+            guard isHLS || isFLV || isHTTPStream else { continue }
             for fmt in stream.format {
                 for codec in fmt.codec {
                     let composed = codec.urlInfo.compactMap {
@@ -94,7 +109,7 @@ extension BilibiliAPIClient {
                         default:
                             hlsOther.append(contentsOf: composed)
                         }
-                    } else if isFLV {
+                    } else if isFLV || fmt.formatName == "flv" {
                         flv.append(contentsOf: composed)
                     }
                 }
@@ -171,7 +186,31 @@ extension BilibiliAPIClient {
 }
 
 private struct LiveRoomPayload: Decodable, Sendable {
-    let list: [LiveRoomDTO]
+    let rooms: [BiliLiveRoom]
+    let receivedCount: Int
+    let hasMore: Bool?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: DynamicKey.self)
+        hasMore = container.decodeBool(keys: ["has_more"])
+        let listKey = DynamicKey("list")
+        guard container.contains(listKey), try !container.decodeNil(forKey: listKey) else {
+            rooms = []
+            receivedCount = 0
+            return
+        }
+
+        var list = try container.nestedUnkeyedContainer(forKey: listKey)
+        var validRooms: [BiliLiveRoom] = []
+        while !list.isAtEnd {
+            let entry = try list.superDecoder()
+            if let room = try? LiveRoomDTO(from: entry).model {
+                validRooms.append(room)
+            }
+        }
+        rooms = validRooms
+        receivedCount = list.currentIndex
+    }
 }
 
 private struct LivePlayInfoPayload: Decodable, Sendable {
@@ -259,31 +298,50 @@ private struct LivePlayURLHost: Decodable, Sendable {
 }
 
 private struct LiveRoomDTO: Decodable, Sendable {
-    let roomid: Int
-    let title: String
-    let uname: String
-    let areaName: String
-    let coverURL: URL?
-    let online: Int
-
-    var model: BiliLiveRoom {
-        BiliLiveRoom(
-            id: roomid,
-            title: title,
-            hostName: uname,
-            areaName: areaName,
-            coverURL: coverURL,
-            viewerCount: online
-        )
-    }
+    let model: BiliLiveRoom?
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: DynamicKey.self)
-        roomid = container.decodeInt(keys: ["roomid"]) ?? 0
-        title = container.decodeString(keys: ["title"]) ?? "直播間"
-        uname = container.decodeString(keys: ["uname"]) ?? "Unknown"
-        areaName = container.decodeString(keys: ["area_name", "area_v2_name", "parent_name"]) ?? ""
-        coverURL = container.decodeString(keys: ["cover", "user_cover", "system_cover", "show_cover"])?.httpsURL
-        online = container.decodeInt(keys: ["online"]) ?? 0
+        guard let roomID = container.decodeInt64(keys: ["roomid", "room_id"]),
+              let id = Int(exactly: roomID), id > 0 else {
+            model = nil
+            return
+        }
+
+        func nonEmptyText(_ keys: String...) -> String? {
+            keys.lazy.compactMap { key in
+                let text = try? container.decode(String.self, forKey: DynamicKey(key))
+                return text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.first { !$0.isEmpty }
+        }
+
+        func imageURL(_ keys: String...) -> URL? {
+            keys.lazy.compactMap { key -> URL? in
+                guard let text = nonEmptyText(key), let url = text.httpsURL,
+                      url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty else { return nil }
+                return url
+            }.first
+        }
+
+        func area(id idKey: String, name nameKey: String) -> LiveArea? {
+            guard let rawID = container.decodeInt64(keys: [idKey]),
+                  let id = Int(exactly: rawID), id > 0, let name = nonEmptyText(nameKey) else { return nil }
+            return LiveArea(id: id, name: name)
+        }
+
+        let hostID = container.decodeInt64(keys: ["uid"])
+        let parentArea = area(id: "parent_id", name: "parent_name")
+            ?? area(id: "area_v2_parent_id", name: "area_v2_parent_name")
+        model = BiliLiveRoom(
+            id: id,
+            title: nonEmptyText("title") ?? "直播間",
+            hostName: nonEmptyText("uname") ?? "未知主播",
+            areaName: nonEmptyText("area_name", "area_v2_name") ?? parentArea?.name ?? "",
+            coverURL: imageURL("cover", "user_cover", "system_cover", "show_cover"),
+            viewerCount: max(0, container.decodeInt(keys: ["online"]) ?? 0),
+            hostID: hostID.flatMap { $0 > 0 ? $0 : nil },
+            hostAvatarURL: imageURL("face", "uface", "up_face", "avatar"),
+            parentArea: parentArea
+        )
     }
 }

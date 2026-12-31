@@ -322,9 +322,9 @@ enum L10n {
     enum about {
         /// Navigation title for the 关于 screen.
         static let title = String(localized: "about.title", defaultValue: "關於")
-        /// Row label: the human-readable marketing version
-        /// (e.g. "0.5.1"). The build number is on a separate
-        /// row right below.
+        static let playIcon = String(localized: "about.playIcon", defaultValue: "播放 Paladala 圖標動畫")
+        static let buildInfo = String(localized: "about.buildInfo", defaultValue: "構建資訊")
+        /// The header displays the marketing version alongside the build number.
         static let version = String(localized: "about.version", defaultValue: "版本")
         /// Row label: the monotonically increasing build
         /// number that the CI workflow bumps on every run
@@ -335,9 +335,9 @@ enum L10n {
         /// Tapping the row copies the identifier to the
         /// clipboard.
         static let identifier = String(localized: "about.identifier", defaultValue: "唯一辨識號")
-        /// Short message that appears at the bottom of the
-        /// screen for ~1.4 s after the user taps the
-        /// identifier row, confirming the copy.
+        static let copyIdentifier = String(localized: "about.copyIdentifier", defaultValue: "複製唯一辨識號")
+        static let identifierHint = String(localized: "about.identifierHint", defaultValue: "回報問題時，請附上辨識號，方便我們確認你使用的版本。")
+        /// Inline confirmation after copying the identifier.
         static let identifierCopied = String(localized: "about.identifierCopied", defaultValue: "已複製到剪貼簿")
         /// Row label: how the running binary is distributed
         /// (debug / TestFlight / App Store / etc.).  Renders
@@ -359,8 +359,7 @@ enum L10n {
         /// Row label: the bundle identifier (e.g.
         /// `com.dt.paladala`).
         static let bundleId = String(localized: "about.bundleId", defaultValue: "Bundle ID")
-        /// Button label that triggers the GitHub Releases
-        /// lookup.
+        /// Checks the project's AltSource feed.
         static let checkForUpdates = String(localized: "about.checkForUpdates", defaultValue: "檢查更新")
         /// Inline status shown under the button while the
         /// network call is in flight.
@@ -370,6 +369,7 @@ enum L10n {
         /// appended after the `·` so the user can see which
         /// version we compared against.
         static let upToDate = String(localized: "about.upToDate", defaultValue: "已是最新版本")
+        static let latestVersion = String(localized: "about.latestVersion", defaultValue: "最新版本")
         /// Status shown when the remote tag is newer than
         /// the local build.  The remote tag follows after
         /// the `·`.

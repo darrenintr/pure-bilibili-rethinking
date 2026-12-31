@@ -753,7 +753,7 @@ struct UPProfileView: View {
             }
             if model.dynamicItems.isEmpty && model.isLoadingDynamics {
                 ForEach(0..<3, id: \.self) { _ in
-                    dynamicRowSkeleton
+                    DynamicPostSkeleton()
                 }
             } else if model.dynamicItems.isEmpty {
                 ContentUnavailableView(
@@ -765,7 +765,8 @@ struct UPProfileView: View {
             } else {
                 LazyVStack(spacing: PaladalaTheme.Spacing.s) {
                     ForEach(model.dynamicItems) { post in
-                        DynamicCardRow(post: post, repository: repository)
+                        DynamicPostRow(post: post, repository: repository, allowsProfileNavigation: false)
+                            .padding(.vertical, PaladalaTheme.Spacing.s)
                             .onAppear {
                                 if model.dynamicHasMore, model.dynamicItems.isNearEnd(post, within: 4) {
                                     Task { await model.loadDynamics(repository: repository) }
@@ -796,25 +797,7 @@ struct UPProfileView: View {
         }
         .padding(PaladalaTheme.Spacing.content)
         .paladalaCardSurface(.liquidGlass)
-    }
-
-    private var dynamicRowSkeleton: some View {
-        HStack(alignment: .top, spacing: PaladalaTheme.Spacing.m) {
-            Circle()
-                .fill(PaladalaTheme.SemanticColor.surface)
-                .frame(width: 36, height: 36)
-            VStack(alignment: .leading, spacing: 6) {
-                Capsule()
-                    .fill(PaladalaTheme.SemanticColor.surface)
-                    .frame(width: 120, height: 12)
-                Capsule()
-                    .fill(PaladalaTheme.SemanticColor.surface)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 12)
-            }
-        }
-        .paladalaShimmer()
-        .accessibilityHidden(true)
+        .frame(maxWidth: DynamicPostRow.maxWidth)
     }
 
     // MARK: - Favorites section
@@ -905,65 +888,6 @@ struct UPProfileView: View {
         }
         .paladalaShimmer()
         .accessibilityHidden(true)
-    }
-}
-
-/// One dynamic card in the UP profile's "动态" sub-tab.
-/// Pulled out of the parent so the same chrome is reusable
-/// when v0.6 adds a "热门动态" tab on the follow feed.
-private struct DynamicCardRow: View {
-    let post: DynamicPost
-    let repository: PaladalaRepository
-    @EnvironmentObject private var router: AppRouter
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
-            HStack(spacing: PaladalaTheme.Spacing.s) {
-                avatar
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(post.author)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Text(post.timeLabel)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            if !post.text.isEmpty {
-                Text(post.text)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let video = post.attachedVideo {
-                NavigationLink(value: video) {
-                    UPVideoListRow(video: video)
-                }
-                .buttonStyle(PaladalaPressBounceButtonStyle())
-            }
-        }
-        .padding(.vertical, PaladalaTheme.Spacing.xs)
-    }
-
-    @ViewBuilder
-    private var avatar: some View {
-        if let url = post.authorAvatarURL {
-            ResilientImage(url: url, maximumPixelSize: 144)
-                .frame(width: 36, height: 36)
-                .clipShape(Circle())
-                .accessibilityHidden(true)
-        } else {
-            Circle()
-                .fill(Color.accentColor.opacity(0.14))
-                .frame(width: 36, height: 36)
-                .overlay(
-                    Image(systemName: "person.fill")
-                        .font(.caption)
-                        .foregroundStyle(Color.accentColor)
-                )
-                .accessibilityHidden(true)
-        }
     }
 }
 

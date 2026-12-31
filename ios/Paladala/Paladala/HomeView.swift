@@ -174,21 +174,20 @@ struct HomeView: View {
                     // `dynamicItems` we let the user see what we have
                     // and use the inline "加载更多" spinner at the
                     // bottom for paginated loads.
-                    SkeletonGrid(
-                        columns: columns.count,
-                        columnSpacing: PaladalaTheme.Spacing.section,
-                        rowSpacing: PaladalaTheme.Spacing.section
-                    )
+                    if model.category == .live {
+                        LiveRoomGrid(rooms: [])
+                    } else {
+                        SkeletonGrid(
+                            columns: columns.count,
+                            columnSpacing: PaladalaTheme.Spacing.section,
+                            rowSpacing: PaladalaTheme.Spacing.section
+                        )
                         .padding(.top, 4)
-                } else if model.category == .live && !model.liveRooms.isEmpty {
-                    LazyVGrid(columns: columns, spacing: PaladalaTheme.Spacing.section) {
-                        ForEach(model.liveRooms) { room in
-                            LiveRoomCard(room: room)
-                        }
                     }
-                    .paladalaGlassGroup()
+                } else if model.category == .live && !model.liveRooms.isEmpty {
+                    LiveRoomGrid(rooms: model.liveRooms)
                 } else if model.category == .follow {
-                    DynamicFeedList(model: model, repository: repository)
+                    DynamicFeedList(model: model, repository: repository, heroNamespace: heroNamespace)
                 } else if model.videos.isEmpty && !(model.category == .search && !model.searchUsers.isEmpty) {
                     HomeEmptyState(
                         category: model.category,
@@ -645,26 +644,16 @@ private struct HomeToolbarGlassModifier: ViewModifier {
     }
 }
 
-/// Follow-tab renderer. Each card reuses the chrome shape from
-/// `DynamicFeedView` (avatar row + text + optional attached video)
-/// so the visual language matches the standalone 动态 tab. The list
-/// also pre-fetches the next offset page when the user approaches
-/// the bottom — same trigger window as `DynamicFeedView`.
+/// Home owns fetching, filtering and pagination. The post layout is shared
+/// with the standalone timeline and profile.
 private struct DynamicFeedList: View {
-    let model: HomeViewModel
+    @ObservedObject var model: HomeViewModel
     let repository: PaladalaRepository
-    @EnvironmentObject private var router: AppRouter
+    let heroNamespace: Namespace.ID?
     @EnvironmentObject private var authStore: AuthStore
 
     var body: some View {
-        if model.dynamicNeedsLogin {
-            HomeEmptyState(
-                category: .follow,
-                searchQuery: "",
-                hasError: false,
-                isLoggedIn: authStore.isLoggedIn
-            )
-        } else if model.dynamicItems.isEmpty && !model.isLoading {
+        if model.dynamicNeedsLogin || (model.dynamicItems.isEmpty && !model.isLoading) {
             HomeEmptyState(
                 category: .follow,
                 searchQuery: "",
@@ -672,9 +661,11 @@ private struct DynamicFeedList: View {
                 isLoggedIn: authStore.isLoggedIn
             )
         } else {
-            LazyVStack(spacing: 14) {
+            LazyVStack(spacing: PaladalaTheme.Spacing.m) {
                 ForEach(model.dynamicItems) { post in
-                    DynamicPostCard(post: post)
+                    DynamicPostRow(post: post, repository: repository, heroNamespace: heroNamespace)
+                        .padding(PaladalaTheme.Spacing.l)
+                        .paladalaCardSurface(.liquidGlass)
                         .onAppear {
                             if model.dynamicItems.isNearEnd(post, within: 5) {
                                 Task { await model.loadMore(repository: repository, accountMid: authStore.activeAccount?.mid ?? 0) }
@@ -688,80 +679,7 @@ private struct DynamicFeedList: View {
                         .padding(.vertical, 8)
                 }
             }
-        }
-    }
-}
-
-/// Card chrome for a single dynamic post. Mirrors the rows in
-/// `DynamicFeedView` so the follow tab and the standalone 动态 tab
-/// render the same shapes — same avatar, same text, same attached
-/// `VideoCard`. Kept private to this file because the public
-/// `DynamicFeedView` body inlines its own copy; refactoring both to
-/// share this type is the next cleanup pass once we know which shapes
-/// the follow tab needs.
-private struct DynamicPostCard: View {
-    let post: DynamicPost
-    @EnvironmentObject private var router: AppRouter
-    @AppStorage("paladala.materialDesign") private var materialDesign: MaterialDesign = .liquidGlass
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                avatar
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(post.author)
-                        .font(.headline)
-                    HStack(spacing: 6) {
-                        Text(post.timeLabel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if post.kind == .liveStarted {
-                            Text("· 開播")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(PaladalaTheme.biliPink)
-                        } else if post.kind == .article {
-                            Text("· 專欄")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        } else if post.kind == .forward {
-                            Text("· 轉發")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                Spacer()
-            }
-            if !post.text.isEmpty {
-                Text(post.text)
-                    .font(.subheadline)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let video = post.attachedVideo {
-                VideoCard(video: video, action: { router.openVideo(video) })
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .paladalaCardSurface(materialDesign)
-    }
-
-    @ViewBuilder
-    private var avatar: some View {
-        if let url = post.authorAvatarURL {
-            ResilientImage(url: url, maximumPixelSize: 160)
-                .frame(width: 42, height: 42)
-                .clipShape(Circle())
-        } else {
-            Circle()
-                .fill(Color.accentColor.opacity(0.12))
-                .frame(width: 42, height: 42)
-                .overlay {
-                    Text(String(post.author.prefix(1)))
-                        .font(PaladalaTheme.FontRole.cardTitle)
-                        .foregroundStyle(.tint)
-                }
+            .frame(maxWidth: DynamicPostRow.maxWidth)
         }
     }
 }

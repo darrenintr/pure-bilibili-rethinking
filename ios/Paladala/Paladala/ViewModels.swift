@@ -1377,19 +1377,102 @@ final class VideoDetailViewModel: ObservableObject {
 
 @MainActor
 final class LiveViewModel: ObservableObject {
-    @Published var rooms: [BiliLiveRoom] = []
-    @Published var isLoading = false
-    @Published var errorMessage: String?
+    @Published private(set) var rooms: [BiliLiveRoom] = []
+    @Published private(set) var areas: [LiveArea] = []
+    @Published private(set) var selectedArea: LiveArea?
+    @Published private(set) var sort: LiveSort = .popular
+    @Published private(set) var isLoading = false
+    @Published private(set) var isLoadingMore = false
+    @Published private(set) var hasMore = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var paginationError: String?
+    @Published private(set) var didLoad = false
+
+    private var nextPage = 1
+    private var requestID: UInt64 = 0
+
+    func select(area: LiveArea?) {
+        guard area?.id != selectedArea?.id else { return }
+        selectedArea = area
+        resetQuery()
+    }
+
+    func select(sort: LiveSort) {
+        guard self.sort != sort else { return }
+        self.sort = sort
+        resetQuery()
+    }
 
     func load(repository: PaladalaRepository) async {
+        guard !isLoading, !Task.isCancelled else { return }
+        // Refresh supersedes any in-flight page from the previous list snapshot.
+        requestID &+= 1
+        let id = requestID
         isLoading = true
+        isLoadingMore = false
         errorMessage = nil
-        do {
-            rooms = try await repository.liveRooms()
-        } catch {
-            errorMessage = "Could not load live rooms."
+        paginationError = nil
+        defer {
+            if id == requestID { isLoading = false }
         }
+
+        do {
+            let page = try await repository.liveRoomsPage(parentAreaID: selectedArea?.id, sort: sort, page: 1)
+            guard id == requestID, !Task.isCancelled else { return }
+            rooms = page.rooms
+            hasMore = page.hasMore
+            nextPage = 2
+            collectAreas(from: page.rooms, replacing: true)
+            didLoad = true
+        } catch {
+            guard id == requestID, !Task.isCancelled, !AppErrorDescriptor.isCancellation(error) else { return }
+            errorMessage = AppErrorDescriptor.describe(error)?.message ?? "請稍後再試。"
+            didLoad = true
+        }
+    }
+
+    func loadMore(repository: PaladalaRepository) async {
+        guard hasMore, !isLoading, !isLoadingMore, !Task.isCancelled else { return }
+        requestID &+= 1
+        let id = requestID
+        isLoadingMore = true
+        paginationError = nil
+        defer {
+            if id == requestID { isLoadingMore = false }
+        }
+
+        do {
+            let page = try await repository.liveRoomsPage(parentAreaID: selectedArea?.id, sort: sort, page: nextPage)
+            guard id == requestID, !Task.isCancelled else { return }
+            var seen = Set(rooms.map(\.id))
+            rooms.append(contentsOf: page.rooms.filter { seen.insert($0.id).inserted })
+            hasMore = page.hasMore
+            nextPage += 1
+            collectAreas(from: page.rooms, replacing: false)
+        } catch {
+            guard id == requestID, !Task.isCancelled, !AppErrorDescriptor.isCancellation(error) else { return }
+            paginationError = "無法載入更多直播間，請重試。"
+        }
+    }
+
+    private func resetQuery() {
+        requestID &+= 1
+        rooms = []
         isLoading = false
+        isLoadingMore = false
+        hasMore = false
+        errorMessage = nil
+        paginationError = nil
+        didLoad = false
+        nextPage = 1
+    }
+
+    private func collectAreas(from rooms: [BiliLiveRoom], replacing: Bool) {
+        guard selectedArea == nil, sort == .popular else { return }
+        var nextAreas = replacing ? [] : areas
+        var seen = Set(nextAreas.map(\.id))
+        nextAreas.append(contentsOf: rooms.compactMap(\.parentArea).filter { seen.insert($0.id).inserted })
+        areas = nextAreas
     }
 }
 

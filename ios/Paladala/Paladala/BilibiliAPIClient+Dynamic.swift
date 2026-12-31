@@ -17,6 +17,9 @@ extension BilibiliAPIClient {
                 URLQueryItem(name: "web_location", value: "333.1365")
             ]
         )
+        if payload.code == -101 {
+            return DynamicFeedPage(items: [], nextOffset: "", hasMore: false, needsLogin: true)
+        }
         try payload.requireOK()
         let data = payload.value
         return DynamicFeedPage(
@@ -70,17 +73,9 @@ extension BilibiliAPIClient {
         let data = payload.value
         var items = data?.items.compactMap(\.post).filter { !$0.id.isEmpty } ?? []
         diagLog(.recommendation, "Attention feed raw items", details: ["count": items.count])
-        // When a followings filter is supplied, drop items whose author
-        // is not in the user's follow set. We keep the original `mid`
-        // (carried via the DynamicCardDTO) on `DynamicPost` so the
-        // filter can run here. Without a filter (e.g. anonymous
-        // fallback), pass through everything.
         if let followingFilter {
-            // Items coming through `DynamicCardDTO.post` lose the raw
-            // `mid` because `DynamicPost` only stores `author`. The
-            // filter is therefore applied at the DTO level by
-            // re-walking the original payload in `attentionFeedDTO`.
-            items = attentionFeedDTO(payload: data, followingFilter: followingFilter)
+            // Keep official or synthetic posts whose author ID is absent.
+            items = items.filter { $0.authorMid.map(followingFilter.contains) ?? true }
             diagLog(.recommendation, "Attention feed filtered items", details: ["count": items.count, "filterSize": followingFilter.count])
         }
         return DynamicFeedPage(
@@ -89,31 +84,6 @@ extension BilibiliAPIClient {
             hasMore: data?.hasMore ?? false,
             needsLogin: false
         )
-    }
-
-    /// Re-walk a decoded `DynamicFeedPayload` and apply the followings
-    /// filter at the DTO level (where `module_author.mid` is still
-    /// available). Returns the `[DynamicPost]` items whose author mid
-    /// is in `followingFilter`. Items without a `module_author.mid`
-    /// are kept by default — the DTO fallback names them "Bilibili"
-    /// which is a synthetic value, and we do not want to drop the
-    /// upstream's official-account posts.
-    private func attentionFeedDTO(
-        payload: DynamicFeedPayload?,
-        followingFilter: Set<Int64>
-    ) -> [DynamicPost] {
-        guard let payload else { return [] }
-        return payload.items.compactMap { dto -> DynamicPost? in
-            guard dto.visible, !dto.id.isEmpty else { return nil }
-            guard let post = dto.post else { return nil }
-            // The DTO exposes author mid only via the decoder path; if
-            // the author mid is unknown we keep the item (defensive
-            // default — official-account posts would otherwise vanish).
-            if let mid = dto.authorMid {
-                return followingFilter.contains(mid) ? post : nil
-            }
-            return post
-        }
     }
 
     /// Fetch a UP's own dynamic posts (the same shape the follow
@@ -187,16 +157,12 @@ private struct DynamicCardDTO: Decodable, Sendable {
     let id: String
     let visible: Bool
     let authorName: String
-    /// Raw author `mid` from `modules.module_author.mid`. Exposed so
-    /// the follow-feed path can filter against the user's followings
-    /// set without re-decoding the JSON. `nil` when the upstream
-    /// omitted the field (rare — only on synthetic / official-account
-    /// posts in our observed payloads).
     let authorMid: Int64?
     let authorAvatarURL: URL?
     let text: String
     let attachedVideo: BiliVideo?
     let timeLabel: String
+    let imageURLs: [URL]
 
     var post: DynamicPost? {
         guard visible else { return nil }
@@ -206,7 +172,9 @@ private struct DynamicCardDTO: Decodable, Sendable {
             authorAvatarURL: authorAvatarURL,
             text: text,
             timeLabel: timeLabel,
-            attachedVideo: attachedVideo
+            attachedVideo: attachedVideo,
+            authorMid: authorMid,
+            imageURLs: imageURLs
         )
     }
 
@@ -228,19 +196,37 @@ private struct DynamicCardDTO: Decodable, Sendable {
         let major = try? moduleDynamic?.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("major"))
         let archive = try? major?.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("archive"))
         let opus = try? major?.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("opus"))
+        let summary = try? opus?.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("summary"))
+        let draw = try? major?.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("draw"))
 
         let descText = desc?.decodeString(keys: ["text"])?.strippingHTML ?? ""
         let archiveTitle = archive?.decodeString(keys: ["title"])?.strippingHTML ?? ""
-        let opusSummary = opus?.decodeString(keys: ["summary", "title"])?.strippingHTML ?? ""
-        text = [descText, opusSummary, archiveTitle].first(where: { !$0.isEmpty }) ?? ""
+        let opusText = summary?.decodeString(keys: ["text"])?.strippingHTML ?? ""
+        let legacyOpusText = opus?.decodeString(keys: ["summary", "title"])?.strippingHTML ?? ""
+        text = [descText, opusText, legacyOpusText, archiveTitle].first(where: { !$0.isEmpty }) ?? ""
+
+        let opusImages = Self.imageURLs(in: opus, arrayKey: "pics", urlKey: "url")
+        imageURLs = opusImages.isEmpty
+            ? Self.imageURLs(in: draw, arrayKey: "items", urlKey: "src")
+            : opusImages
 
         if let archive {
             let bvid = archive.decodeString(keys: ["bvid"]) ?? ""
             let aid = archive.decodeInt(keys: ["aid", "id"]) ?? 0
             let cid = archive.decodeInt(keys: ["cid"]) ?? 0
             let coverURL = archive.decodeString(keys: ["cover"])?.httpsURL
-            let duration = archive.decodeInt(keys: ["duration"]) ?? 0
+            let duration = archive.decodeString(keys: ["duration"]).flatMap(Self.durationSeconds)
+                ?? archive.decodeString(keys: ["duration_text"]).flatMap(Self.durationSeconds)
+                ?? 0
             let stat = try? archive.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("stat"))
+            let owner = try? archive.nestedContainer(keyedBy: DynamicKey.self, forKey: DynamicKey("owner"))
+            let ownerMids = [
+                owner?.decodeInt64(keys: ["mid"]),
+                archive.decodeInt64(keys: ["owner_mid"]),
+                archive.decodeInt64(keys: ["mid"]),
+                authorMid
+            ]
+            let ownerMid = ownerMids.compactMap { $0 }.first(where: { $0 > 0 }) ?? 0
             attachedVideo = BiliVideo(
                 bvid: bvid,
                 aid: aid,
@@ -257,11 +243,45 @@ private struct DynamicCardDTO: Decodable, Sendable {
                 coinCount: stat?.decodeInt(keys: ["coin"]),
                 shareCount: stat?.decodeInt(keys: ["share"]),
                 description: descText,
-                ownerMid: 0
+                ownerMid: ownerMid
             )
         } else {
             attachedVideo = nil
         }
+    }
+
+    private static func imageURLs(
+        in container: KeyedDecodingContainer<DynamicKey>?,
+        arrayKey: String,
+        urlKey: String
+    ) -> [URL] {
+        guard var entries = try? container?.nestedUnkeyedContainer(forKey: DynamicKey(arrayKey)) else { return [] }
+        var urls: [URL] = []
+        while !entries.isAtEnd {
+            guard let decoder = try? entries.superDecoder() else { break }
+            guard let entry = try? decoder.container(keyedBy: DynamicKey.self),
+                  let url = entry.decodeString(keys: [urlKey])?.httpsURL,
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host, !host.isEmpty else { continue }
+            urls.append(url)
+        }
+        return urls
+    }
+
+    private static func durationSeconds(_ raw: String) -> Int? {
+        if let seconds = Int(raw) { return seconds >= 0 ? seconds : nil }
+
+        let parts = raw.split(separator: ":", omittingEmptySubsequences: false)
+        guard (2...3).contains(parts.count) else { return nil }
+        var duration = 0
+        for (index, part) in parts.enumerated() {
+            guard let value = Int(part), value >= 0, index == 0 || value < 60 else { return nil }
+            let (scaled, multiplyOverflow) = duration.multipliedReportingOverflow(by: 60)
+            let (seconds, addOverflow) = scaled.addingReportingOverflow(value)
+            guard !multiplyOverflow, !addOverflow else { return nil }
+            duration = seconds
+        }
+        return duration
     }
 
     private static func relativeTimeLabel(from timestamp: Int64) -> String {

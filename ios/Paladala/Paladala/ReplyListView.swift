@@ -74,7 +74,7 @@ struct ReplyListView: View {
     }
 
     private func commentCard(_ comment: BiliComment) -> some View {
-        DiscussionCommentCard(comment: comment, openReplies: nil, like: {
+        DiscussionCommentContent(comment: comment, openReplies: nil, like: {
             Haptics.tap()
             Task {
                 await model.performCommentAction(repository: repository, rpid: comment.id, actionType: "like")
@@ -82,6 +82,8 @@ struct ReplyListView: View {
         }) {
             EmptyView()
         }
+        .padding(PaladalaTheme.Spacing.m)
+        .paladalaCardSurface(.liquidGlass)
     }
 
     private var replyComposer: some View {
@@ -126,8 +128,8 @@ struct ReplyListView: View {
     }
 }
 
-/// Shared comment card for the video discussion and full reply thread.
-struct DiscussionCommentCard<Preview: View>: View {
+/// The video discussion uses flat rows and the reply thread supplies its own card surface.
+struct DiscussionCommentContent<Preview: View>: View {
     let comment: BiliComment
     let openReplies: (() -> Void)?
     let like: () -> Void
@@ -136,7 +138,8 @@ struct DiscussionCommentCard<Preview: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: PaladalaTheme.Spacing.s) {
             HStack(spacing: PaladalaTheme.Spacing.s) {
-                ResilientImage(url: comment.avatarURL, maximumPixelSize: 144)
+                ResilientImage(url: comment.avatarURL, maximumPixelSize: 144,
+                               placeholderInitial: String(comment.authorName.prefix(1)))
                     .frame(width: 36, height: 36)
                     .clipShape(Circle())
                     .accessibilityHidden(true)
@@ -176,8 +179,6 @@ struct DiscussionCommentCard<Preview: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(PaladalaTheme.Spacing.m)
-        .paladalaCardSurface(.liquidGlass)
         .accessibilityElement(children: .contain)
     }
 

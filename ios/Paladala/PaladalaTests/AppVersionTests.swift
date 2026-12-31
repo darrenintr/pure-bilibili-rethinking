@@ -1,9 +1,18 @@
+import UIKit
 import XCTest
 @testable import Paladala
 
 /// Test the packaged versions and fingerprint without assuming a particular
 /// signing identity or a hard-coded build number.
 final class AppVersionTests: XCTestCase {
+
+    @MainActor
+    func testAboutIconIsPackagedAtFullResolution() throws {
+        // The launcher icon alone isn't exposed as a named UIKit image.
+        let icon = try XCTUnwrap(UIImage(named: "AboutAppIcon")?.cgImage)
+        XCTAssertEqual(icon.width, icon.height)
+        XCTAssertGreaterThanOrEqual(icon.width, 112 * 3)
+    }
 
     func testEnterpriseLabelReadsTheEmbeddedProfilePlist() throws {
         for allowed in [true, false] {
