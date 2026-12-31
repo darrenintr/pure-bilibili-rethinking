@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Result of attempting to read a cached feed snapshot. Never throws —
 /// the warmer is best-effort and logs every failure path so the cold-start
@@ -43,10 +44,28 @@ final class FeedCacheWarmer {
     /// `DiagnosticLogger` row tagged `.feed` so the cold-start trace
     /// records the outcome.
     func seedFromCache(key: String) async -> [BiliVideo]? {
-        let result = await Task.detached(priority: .userInitiated) { [directory] in
-            FeedCacheWarmer.read(directory: directory, key: key)
-        }.value
-        return result.toOptionalCards()
+        await startReading(key: key).task.value
+    }
+
+    /// Use the snapshot in the initial view hierarchy if it finishes during
+    /// app setup. A slower disk read can still race the network normally.
+    struct PendingRead: Sendable {
+        private let buffer = OSAllocatedUnfairLock(initialState: [BiliVideo]?.none)
+        let task: Task<[BiliVideo]?, Never>
+
+        var readyCards: [BiliVideo]? { buffer.withLock { $0 } }
+
+        fileprivate init(directory: URL, key: String) {
+            task = Task.detached(priority: .userInitiated) { [buffer] in
+                let cards = FeedCacheWarmer.read(directory: directory, key: key).toOptionalCards()
+                buffer.withLock { $0 = cards }
+                return cards
+            }
+        }
+    }
+
+    func startReading(key: String) -> PendingRead {
+        PendingRead(directory: directory, key: key)
     }
 
     /// Persist `cards` as the seed snapshot for `key`.  Best-effort:

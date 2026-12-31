@@ -214,7 +214,7 @@ struct HomeView: View {
                             .frame(maxWidth: .infinity)
                             .id(video.id)
                             .onAppear {
-                                if model.videos.isNearEnd(video, within: 4) {
+                                if model.didBootstrap, model.videos.isNearEnd(video, within: 4) {
                                     Task { await model.loadMore(repository: repository, accountMid: accountMid) }
                                 }
                             }

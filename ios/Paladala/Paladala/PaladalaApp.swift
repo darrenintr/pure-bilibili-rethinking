@@ -8,7 +8,7 @@ struct PaladalaApp: App {
     @Environment(\.scenePhase) private var scenePhase
     // HomeView alone observes mutations. The initial request survives the
     // transition from the welcome pages to the tab hierarchy.
-    @State private var homeModel: HomeViewModel
+    @State private var homeFeed: HomeFeedLaunch
     @State private var didStartServices = false
     @State private var downloadGrace: DownloadBackgroundGrace?
     @UIApplicationDelegateAdaptor(PaladalaAppDelegate.self) private var appDelegate
@@ -47,28 +47,23 @@ struct PaladalaApp: App {
         // is not yet constructed at this point.
         FollowNotificationService.shared.registerBackgroundHandler()
         LaunchMetrics.shared.mark(.appInitStart)
+        let feed = HomeFeedLaunch(preload: FeedCacheWarmer.shared.startReading(key: "home"))
+        _homeFeed = State(initialValue: feed)
         // Audio session activation moved out of `init()` —
         // it now happens lazily inside `PlayerController.init`
         // (gated by a one-shot flag), so a cold start that
         // never opens a video never touches the audio HAL.
         let client = BilibiliAPIClient()
-        // Pre-warm WbiSigner keys off the launch critical
-        // path.  The first signed API request (typically the
-        // home feed) used to pay a synchronous round-trip to
-        // `/x/web-interface/nav`; with this fire-and-forget
-        // task the keys are usually cached by the time the
-        // feed view kicks off its network load.
+        // The first feed joins this request if it is still in flight.
         Task.detached(priority: .userInitiated) {
-            await BilibiliAPIClient.prewarmWbiKeys()
+            await client.prewarmWbiKeys()
         }
         let repo = PaladalaRepository(apiClient: client)
         let auth = AuthStore()
         let appRouter = AppRouter()
-        let feed = HomeViewModel()
         _authStore = StateObject(wrappedValue: auth)
         _router = StateObject(wrappedValue: appRouter)
         _repository = StateObject(wrappedValue: repo)
-        _homeModel = State(initialValue: feed)
 
         // Install live providers before any feed work. Account changes are
         // picked up by the next request without recreating the API client.
@@ -137,7 +132,7 @@ struct PaladalaApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(repository: repository, homeModel: homeModel)
+            RootView(repository: repository, homeModel: homeFeed.model)
                 .environmentObject(router)
                 .environmentObject(authStore)
                 .environmentObject(repository)
@@ -184,9 +179,12 @@ struct PaladalaApp: App {
                         }
                     }
 
-                    // Loopback is started on demand for fallback, sharing or live playback.
-                    Task.detached(priority: .utility) {
-                        await CDNManager.shared.ensureProbedOnLaunch()
+                    // Only automatic selection consumes launch measurements.
+                    // Keep the manual speed test available in CDN settings.
+                    if UserDefaults.standard.bool(forKey: CDNManager.autoPickEnabledKey) {
+                        Task(priority: .utility) {
+                            await CDNManager.shared.ensureProbedOnLaunch()
+                        }
                     }
                     ICloudSync.shared.bootstrap()
                 }
@@ -337,11 +335,11 @@ final class DownloadBackgroundGrace {
 // MARK: - Logger
 
 @MainActor
-final class Logger: ObservableObject {
+final class Logger: @preconcurrency ObservableObject {
     static let shared = Logger()
 
-    @Published private(set) var logs: [String] = []
-    private let maxLogs = 1000
+    let objectWillChange = ObservableObjectPublisher()
+    private(set) var logs = LogHistory<String>(capacity: 1_000)
 
     private init() {}
 
@@ -353,21 +351,11 @@ final class Logger: ObservableObject {
         let timestamp = timestampFormatter.string(from: Date())
         let logEntry = "[\(timestamp)] [\(fileName):\(line)] \(message)"
 
-        // `Logger` is @MainActor; the @Published mutation
-        // runs on main.  `bpLog(...)` (the callsite deferred
-        // to PR-D) is called from every thread on the planet,
-        // including URLSession and AVPlayer background
-        // callbacks, so `bpLog` re-enters the main actor via
-        // `Task { @MainActor in Logger.shared.log(...) }`.
-        // Here inside `log(...)` we are already on the main
-        // actor, so the mutation is a direct write.
-        if self.logs.isEmpty {
-            self.logs.append("[Paladala Session Start]")
+        objectWillChange.send()
+        if logs.isEmpty {
+            logs.append("[Paladala Session Start]")
         }
-        self.logs.append(logEntry)
-        if self.logs.count > self.maxLogs {
-            self.logs.removeFirst()
-        }
+        logs.append(logEntry)
         // PR-B D10: previously this `print(logEntry)`
         // fired once per diagLog line — every chunk
         // arrival, every seek, every generation bump,
@@ -412,7 +400,8 @@ final class Logger: ObservableObject {
     func clear() {
         // `Logger` is @MainActor; `bpLog` already hopped
         // us onto the main actor before calling this.
-        self.logs.removeAll()
+        objectWillChange.send()
+        logs.removeAll()
     }
 }
 

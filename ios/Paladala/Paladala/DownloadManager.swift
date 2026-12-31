@@ -23,6 +23,9 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private var session: URLSession?
     private var segments = DownloadSegmentRegistry()
+    private nonisolated static let stagingQueue = DispatchQueue(
+        label: "Paladala.DownloadManager.staging", qos: .utility
+    )
 
     /// Pending-download metadata keyed by `bvid`.  Populated
     /// in `start(video:playback:)` and consumed in
@@ -50,23 +53,34 @@ final class DownloadManager: NSObject, ObservableObject {
         super.init()
     }
 
-    func bootstrap() {
-        guard session == nil else { return }
-        // A foreground transfer cannot resume after the process exits.
-        let abandoned = (try? FileManager.default.contentsOfDirectory(
-            at: DownloadStore.inProgressURL, includingPropertiesForKeys: nil
-        ))?.filter { url in
-            let name = url.lastPathComponent
-            let isAttempt = name.dropLast(36).last == "-" && UUID(uuidString: String(name.suffix(36))) != nil
-            // Older builds used the bare BVID as the staging directory.
-            let isLegacy = name.hasPrefix("BV") && name.count == 12 && name.allSatisfy { $0.isLetter || $0.isNumber }
-            return isAttempt || isLegacy
-        } ?? []
-        if !abandoned.isEmpty {
+    /// Foreground transfers cannot resume after the process exits. Capture
+    /// the paths before the first new attempt can create its staging directory.
+    nonisolated static func scheduleAbandonedStagingCleanup() {
+        stagingQueue.async {
+            let abandoned = abandonedStagingDirectories(in: DownloadStore.inProgressURL)
+            guard !abandoned.isEmpty else { return }
             Task.detached(priority: .utility) {
                 for url in abandoned { try? FileManager.default.removeItem(at: url) }
             }
         }
+    }
+
+    nonisolated static func abandonedStagingDirectories(in directory: URL) -> [URL] {
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isDirectoryKey]
+        )) ?? []
+        return entries.filter { url in
+            let name = url.lastPathComponent
+            let isAttempt = name.dropLast(36).last == "-" && UUID(uuidString: String(name.suffix(36))) != nil
+            // Older builds used the bare BVID as the staging directory.
+            let isLegacy = name.hasPrefix("BV") && name.count == 12 && name.allSatisfy { $0.isLetter || $0.isNumber }
+            guard isAttempt || isLegacy else { return false }
+            return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }
+    }
+
+    private func startSessionIfNeeded() {
+        guard session == nil else { return }
         // The background-session daemon rejects the byte-range requests
         // required by this CDN. Foreground tasks use the app's background
         // grace period when the user switches away.
@@ -122,7 +136,6 @@ final class DownloadManager: NSObject, ObservableObject {
         // Already saved: smart-download batch actions can re-offer
         // a completed video before the list refreshes.
         guard !DownloadStore.shared.records.contains(where: { $0.bvid == bvid }) else { return }
-        bootstrap()
         Self.requestNotificationPermissionIfNeeded()
         // VOD with audio = 4 segments (video.init, video.media,
         // audio.init, audio.media).  If for some reason the
@@ -159,9 +172,13 @@ final class DownloadManager: NSObject, ObservableObject {
             "\(bvid)-\(attemptID.uuidString)", isDirectory: true
         )
         do {
-            try FileManager.default.createDirectory(
-                at: staging, withIntermediateDirectories: true
-            )
+            // Wait for the launch snapshot only. Removing the captured
+            // paths can run independently of this new attempt.
+            try Self.stagingQueue.sync {
+                let files = FileManager.default
+                try files.createDirectory(at: DownloadStore.inProgressURL, withIntermediateDirectories: true)
+                try files.createDirectory(at: staging, withIntermediateDirectories: false)
+            }
         } catch {
             bpLog("DownloadManager could not create staging: \(error)")
             diagLog(.download, "staging dir create failed",
@@ -169,6 +186,7 @@ final class DownloadManager: NSObject, ObservableObject {
             stateByBvid[bvid] = .failed(message: "staging dir")
             return
         }
+        startSessionIfNeeded()
         pendingByBvid[bvid] = PendingDownload(
             video: video,
             playback: playback,

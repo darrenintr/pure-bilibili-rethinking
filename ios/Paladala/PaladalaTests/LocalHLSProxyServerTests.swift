@@ -1,3 +1,4 @@
+import Network
 import Synchronization
 import XCTest
 @testable import Paladala
@@ -141,6 +142,119 @@ final class LocalHLSProxyServerTests: XCTestCase {
             height: 1080,
             qualityId: nil
         )
+    }
+
+    private func localMediaFixture(directory: URL, proxy: LocalHLSProxyServer) async throws -> URL {
+        let track = makeTrack(baseURL: URL(string: "https://fixture.invalid/sample.m4s")!)
+        var playback = BiliPlayback(dash: BiliDashSource(video: track, audio: nil),
+                                    fallbackURL: nil, referer: track.baseURL)
+        playback.localContext = LocalPlaybackContext(directory: directory, mergedVideo: nil, mergedAudio: nil)
+        let playlist = try await proxy.serveLocal(playback: playback)
+        let key = Data(track.baseURL.absoluteString.utf8).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+        return try XCTUnwrap(URL(string: "/media?u=\(key)&from=\(track.mediaStartOffset)",
+                                 relativeTo: playlist)?.absoluteURL)
+    }
+
+    func testLocalMediaStreamsExactBlocksAndHonorsRelativeSeeks() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let block = 256 * 1024
+        var payload = Data(repeating: 0x11, count: block)
+        payload.append(Data(repeating: 0x22, count: block))
+        payload.append(contentsOf: [0x33, 0x44, 0x55])
+        try payload.write(to: directory.appending(path: "video.media"))
+        let proxy = LocalHLSProxyServer(port: 0)
+        defer { proxy.stop() }
+        let media = try await localMediaFixture(directory: directory, proxy: proxy)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        let (full, response) = try await session.data(from: media)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(full, payload)
+        // The logical resource starts 17 bytes into the file.
+        let start = 17
+        let length = payload.count - start
+        let part = try XCTUnwrap(URL(string: media.absoluteString + "&to=\(1280 + payload.count - 1)"))
+        let resource = try XCTUnwrap(URL(string: part.absoluteString.replacingOccurrences(
+            of: "from=1280", with: "from=\(1280 + start)"
+        )))
+        let cases: [(String, Range<Int>)] = [
+            ("0-1", 0..<2),
+            ("0-\(block - 2)", 0..<(block - 1)),
+            ("0-\(block - 1)", 0..<block),
+            ("0-\(block)", 0..<(block + 1)),
+            ("\(block - 20)-", (block - 20)..<length),
+            ("-3", (length - 3)..<length),
+            ("\(length - 2)-\(length + 5)", (length - 2)..<length)
+        ]
+        for (spec, range) in cases {
+            var request = URLRequest(url: resource)
+            request.setValue("bytes=\(spec)", forHTTPHeaderField: "Range")
+            let (data, result) = try await session.data(for: request)
+            let http = try XCTUnwrap(result as? HTTPURLResponse)
+            XCTAssertEqual(http.statusCode, 206, spec)
+            XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Length"), "\(range.count)", spec)
+            XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Range"),
+                           "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(length)", spec)
+            XCTAssertEqual(data, payload[(start + range.lowerBound)..<(start + range.upperBound)], spec)
+        }
+        var pastEnd = URLRequest(url: resource)
+        pastEnd.setValue("bytes=\(length)-", forHTTPHeaderField: "Range")
+        let (_, result) = try await session.data(for: pastEnd)
+        let http = try XCTUnwrap(result as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 416)
+        XCTAssertEqual(http.value(forHTTPHeaderField: "Content-Range"), "bytes */\(length)")
+    }
+
+    func testSwitchingPlaybackClosesBackpressuredFileResponse() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "video.media")
+        let size = 64 * 1024 * 1024
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: UInt64(size))
+        try handle.close()
+        let proxy = LocalHLSProxyServer(port: 0)
+        defer { proxy.stop() }
+        let url = try await localMediaFixture(directory: directory, proxy: proxy)
+        let port = try XCTUnwrap(NWEndpoint.Port(rawValue: UInt16(try XCTUnwrap(url.port))))
+        let client = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        defer { client.cancel() }
+        client.start(queue: .global())
+        let path = url.path + "?" + (url.query ?? "")
+        let request = "GET \(path) HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        client.send(content: Data(request.utf8), completion: .contentProcessed { _ in })
+        let started = XCTestExpectation(description: "First response bytes")
+        client.receive(minimumIncompleteLength: 1, maximumLength: 1) { data, _, _, _ in
+            XCTAssertEqual(data?.first, 0x48)
+            started.fulfill()
+        }
+        let first = await XCTWaiter.fulfillment(of: [started], timeout: 5)
+        XCTAssertEqual(first, .completed)
+        guard first == .completed else { return }
+        // Leave the socket unread during replacement. Draining it afterwards
+        // must hit EOF before the entire sparse file is delivered.
+        _ = try await localMediaFixture(directory: directory, proxy: proxy)
+        let finished = XCTestExpectation(description: "Old connection closed")
+        @Sendable func drain(_ received: Int) {
+            client.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, done, error in
+                let total = received + (data?.count ?? 0)
+                if done || error != nil || total >= size {
+                    XCTAssertLessThan(total, size)
+                    finished.fulfill()
+                } else {
+                    drain(total)
+                }
+            }
+        }
+        drain(0)
+        let result = await XCTWaiter.fulfillment(of: [finished], timeout: 5)
+        XCTAssertEqual(result, .completed)
     }
 
     func test_failover_clampsAtLastBackupInsteadOfReturningToPrimary() {

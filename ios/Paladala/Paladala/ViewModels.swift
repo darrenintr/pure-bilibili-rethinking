@@ -1,6 +1,27 @@
 import Combine
 import Foundation
 
+/// Start reading at app init, but sample the result only when the first
+/// scene or the network bootstrap actually needs the shared home model.
+@MainActor
+final class HomeFeedLaunch {
+    private var preload: FeedCacheWarmer.PendingRead?
+    private(set) lazy var model = HomeViewModel(cachedVideos: preload?.readyCards)
+
+    init(preload: FeedCacheWarmer.PendingRead) {
+        self.preload = preload
+    }
+
+    func bootstrap(repository: PaladalaRepository, accountMid: Int64) async {
+        guard let preload else { return }
+        let feed = model
+        self.preload = nil
+        await feed.bootstrap(repository: repository, accountMid: accountMid) {
+            await preload.task.value
+        }
+    }
+}
+
 @MainActor
 final class HomeViewModel: ObservableObject {
     @Published var category: HomeCategory = .recommend
@@ -40,6 +61,13 @@ final class HomeViewModel: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var searchPaginationTask: Task<Void, Never>?
     private var suggestionTask: Task<Void, Never>?
+
+    init(cachedVideos: [BiliVideo]? = nil) {
+        if let cachedVideos, !cachedVideos.isEmpty {
+            videos = cachedVideos
+            LaunchMetrics.shared.mark(.firstFeedCached)
+        }
+    }
 
     /// Race the disk snapshot and live feed so either source can paint first.
     func bootstrap(

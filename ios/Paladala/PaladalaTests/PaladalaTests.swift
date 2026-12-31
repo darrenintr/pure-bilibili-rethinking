@@ -91,6 +91,123 @@ final class PaladalaTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.metrics.lastPath, "/x/web-interface/newlist")
     }
 
+    func testPrewarmAndConcurrentFeedRequestsShareOneNavigationFetch() async throws {
+        let session = makeStubSession(delay: 0.1) { request in
+            if request.url?.path == "/x/web-interface/nav" {
+                return Self.playbackNavResponse(for: request)
+            }
+            return Self.emptyVideoListResponse(for: request)
+        }
+        defer { session.invalidateAndCancel() }
+        let client = BilibiliAPIClient(session: session)
+
+        async let prewarm: Void = client.prewarmWbiKeys()
+        async let first = client.recommendedVideos()
+        async let second = client.recommendedVideos(freshIndex: 1)
+        _ = try await (prewarm, first, second)
+        XCTAssertEqual(StubURLProtocol.metrics.started, 3)
+        await client.prewarmWbiKeys()
+        XCTAssertEqual(StubURLProtocol.metrics.started, 3)
+
+        await client.invalidateWBISigner()
+        await client.prewarmWbiKeys()
+        XCTAssertEqual(StubURLProtocol.metrics.started, 4)
+    }
+
+    func testCancelledFeedDoesNotCancelSharedPrewarm() async throws {
+        let session = makeStubSession(delay: 0.2) { request in
+            XCTAssertEqual(request.url?.path, "/x/web-interface/nav")
+            return Self.playbackNavResponse(for: request)
+        }
+        defer { session.invalidateAndCancel() }
+        let client = BilibiliAPIClient(session: session)
+        let prewarm = Task { await client.prewarmWbiKeys() }
+        for _ in 0..<100 where StubURLProtocol.metrics.started == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let feed = Task { try await client.recommendedVideos() }
+        try await Task.sleep(for: .milliseconds(20))
+        feed.cancel()
+        do {
+            _ = try await feed.value
+            XCTFail("Cancelled feed should stop before making a recommendation request")
+        } catch is CancellationError {}
+        await prewarm.value
+        await client.prewarmWbiKeys()
+        XCTAssertEqual(StubURLProtocol.metrics.started, 1)
+        // URLProtocol.stopLoading can also be called after a successful delivery.
+        // A completed response and no second fetch prove prewarm filled the cache.
+        XCTAssertEqual(StubURLProtocol.metrics.finished, 1)
+    }
+
+    func testFailedPrewarmCanRetry() async throws {
+        let session = makeStubSession { request in
+            if StubURLProtocol.metrics.started == 1 { throw URLError(.timedOut) }
+            return Self.playbackNavResponse(for: request)
+        }
+        defer { session.invalidateAndCancel() }
+        let client = BilibiliAPIClient(session: session)
+        await client.prewarmWbiKeys()
+        await client.prewarmWbiKeys()
+        await client.prewarmWbiKeys()
+        XCTAssertEqual(StubURLProtocol.metrics.started, 2)
+    }
+
+    func testSignedFeedRetriesRejectedEnvelopeEvenWhenPayloadHasWrongType() async throws {
+        let session = makeStubSession { request in
+            if request.url?.path == "/x/web-interface/nav" {
+                return Self.playbackNavResponse(for: request)
+            }
+            let (response, _) = Self.response(statusCode: 200, for: request)
+            if StubURLProtocol.metrics.started == 2 {
+                return (response, Data(#"{"code":-403,"data":"rejected"}"#.utf8))
+            }
+            return (response, Data(#"{"code":0,"data":{"item":[{"bvid":"BVRetry","title":"Retry","aid":1,"cid":2}]}}"#.utf8))
+        }
+        defer { session.invalidateAndCancel() }
+        let videos = try await BilibiliAPIClient(session: session).recommendedVideos()
+        XCTAssertEqual(videos.map(\.bvid), ["BVRetry"])
+        XCTAssertEqual(StubURLProtocol.metrics.started, 4)
+    }
+
+    func testEpisodeResolvesNestedPlaybackFromOneRequest() async throws {
+        let session = makeStubSession { request in
+            XCTAssertEqual(request.url?.path, "/pgc/player/web/v2/playurl")
+            let (response, _) = Self.response(statusCode: 200, for: request)
+            let body = #"{"code":0,"result":{"video_info":{"hls_url":"https://example.com/episode.m3u8","accept_quality":[80,64],"quality":80}}}"#
+            return (response, Data(body.utf8))
+        }
+        defer { session.invalidateAndCancel() }
+        let playback = try await BilibiliAPIClient(session: session).pgcPlayurl(epId: 42, seasonId: 9)
+        XCTAssertEqual(playback.fallbackURL?.lastPathComponent, "episode.m3u8")
+        XCTAssertEqual(playback.referer.absoluteString, "https://www.bilibili.com/bangumi/play/ss9")
+        XCTAssertEqual(playback.acceptQuality, [80, 64])
+        XCTAssertEqual(StubURLProtocol.metrics.started, 1)
+    }
+
+    func testEpisodeErrorsPreserveAvailabilityAndMissingData() async throws {
+        let session = makeStubSession { request in
+            let (response, _) = Self.response(statusCode: 200, for: request)
+            let body = StubURLProtocol.metrics.started == 1
+                ? #"{"code":-10403,"message":"unavailable"}"#
+                : #"{"code":0,"result":{}}"#
+            return (response, Data(body.utf8))
+        }
+        defer { session.invalidateAndCancel() }
+        let client = BilibiliAPIClient(session: session)
+        do {
+            _ = try await client.pgcPlayurl(epId: 1)
+            XCTFail("Expected an availability error")
+        } catch BilibiliAPIError.api(let message) {
+            XCTAssertEqual(message, "unavailable")
+        }
+        do {
+            _ = try await client.pgcPlayurl(epId: 2)
+            XCTFail("Expected a missing payload error")
+        } catch BilibiliAPIError.missingData {}
+        XCTAssertEqual(StubURLProtocol.metrics.started, 2)
+    }
+
     func test_playbackTransportTimeoutDoesNotTryLowerQualities() async throws {
         let session = makeStubSession { request in
             if request.url?.path == "/x/web-interface/nav" {
@@ -808,6 +925,55 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
             data.append(buffer, count: read)
         }
         return String(data: data, encoding: .utf8)
+    }
+}
+
+final class DanmakuProtobufDecoderTests: XCTestCase {
+    func testDecodesSlicedDataWithUnicodeAndKeepsWireOrderAndFallbackIDs() throws {
+        let text = " \u{FEFF}彈幕👋\n"
+        let textWithBOM = lengthDelimited(7, [0xef, 0xbb, 0xbf] + Array(text.utf8))
+        let invalidUTF8 = lengthDelimited(7, [0xf0, 0x28, 0x8c, 0xbc])
+        let skippedFixed64: [UInt8] = [0x49] + Array(repeating: 0xff, count: 8)
+        let firstFields: [UInt8] = [0x10, 100, 0x18, 1, 0x20, 25, 0x28, 0xac, 0x02]
+        let first = lengthDelimited(1, firstFields + textWithBOM + invalidUTF8 + skippedFixed64)
+        let blank = lengthDelimited(1, lengthDelimited(7, Array("\t　\n".utf8)))
+        let invalid = lengthDelimited(1, invalidUTF8)
+        let earlier = lengthDelimited(1, [0x08, 7, 0x10, 5] + lengthDelimited(7, Array("早".utf8)))
+        let tied = lengthDelimited(1, [0x10, 5] + lengthDelimited(7, Array("同時".utf8)))
+        let skippedFixed32: [UInt8] = [0x1d, 1, 2, 3, 4]
+        let skippedLength = lengthDelimited(4, [0xff])
+        let payload = Data([0xff] + first + blank + invalid + earlier + skippedFixed32 + skippedLength + tied)
+
+        let decoded = try BiliDanmakuProtobufDecoder.parse(payload.dropFirst())
+
+        XCTAssertEqual(decoded.map(\.text), [text, "早", "同時"])
+        XCTAssertEqual(decoded.map(\.id), [0, 7, 2])
+        XCTAssertEqual(decoded.map(\.time), [0.1, 0.005, 0.005])
+        XCTAssertEqual(decoded.first?.mode, 1)
+        XCTAssertEqual(decoded.first?.fontSize, 25)
+        XCTAssertEqual(decoded.first?.color, 300)
+    }
+
+    func testRejectsMalformedWireDataAndKeepsChildReadsWithinTheirBounds() throws {
+        XCTAssertTrue(try BiliDanmakuProtobufDecoder.parse(Data()).isEmpty)
+        let validItem = lengthDelimited(1, lengthDelimited(7, [0x61]))
+        let malformed: [[UInt8]] = [
+            [0],
+            [0x0a, 5, 0x3a, 1, 0x61],
+            lengthDelimited(1, [0x3a, 1]) + validItem,
+            lengthDelimited(1, [0x10, 0x80]) + validItem,
+            [0x11, 0, 0, 0],
+            [0x13],
+            Array(repeating: 0xff, count: 9) + [0x02]
+        ]
+
+        for fixture in malformed {
+            XCTAssertThrowsError(try BiliDanmakuProtobufDecoder.parse(Data(validItem + fixture)), "\(fixture)")
+        }
+    }
+
+    private func lengthDelimited(_ field: UInt8, _ bytes: [UInt8]) -> [UInt8] {
+        [field << 3 | 2, UInt8(bytes.count)] + bytes
     }
 }
 

@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Synchronization
 
 // MARK: - App API signing credentials
 //
@@ -70,7 +69,7 @@ final class BilibiliAPIClient: @unchecked Sendable {
     let suggestBaseURL = URL(string: "https://s.search.bilibili.com")!
     let session: URLSession
     let decoder: JSONDecoder
-    private let wbiSigner = WbiSigner()
+    private let wbiSigner: WbiSigner
     /// Auth providers read `AuthStore`, which is main-actor isolated.
     /// Requests themselves may run on any executor, so we keep the
     /// provider references behind a lock and invoke their closures on
@@ -210,27 +209,12 @@ final class BilibiliAPIClient: @unchecked Sendable {
             self.session = URLSession(configuration: config)
         }
         self.decoder = JSONDecoder()
+        self.wbiSigner = WbiSigner(session: self.session)
     }
 
-    /// Boot-time pre-fetch of the WBI signing keys.  Builds
-    /// its own short-lived URLSession with the same defaults
-    /// as `init(session:)` (so headers, timeouts, and
-    /// connectivity wait all match) and forwards to the
-    /// private `WbiSigner.prewarm(using:)`.  Safe to call
-    /// from `PaladalaApp.init()` without an existing
-    /// client instance.
-    static func prewarmWbiKeys() async {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 60
-        config.waitsForConnectivity = true
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.httpAdditionalHeaders = [
-            "User-Agent": DeviceInfo.shared.userAgent,
-            "Referer": "https://www.bilibili.com"
-        ]
-        let session = URLSession(configuration: config)
-        await WbiSigner.prewarm(using: session)
+    /// Use the same connection pool and in-flight request as the feed.
+    func prewarmWbiKeys() async {
+        await wbiSigner.prewarm()
     }
 
     // Internal visibility: the app-signed `CommentEndpoint` reads
@@ -266,13 +250,7 @@ final class BilibiliAPIClient: @unchecked Sendable {
         Insecure.MD5.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Raw-body companion to `get<T>`.  Same retry / referer
-    /// / WBI-sign behaviour as `get<T>`, but returns the
-    /// raw `Data` so the PGC playurl path can re-decode the
-    /// `result.video_info` JSON object as the UGC-shaped
-    /// `PlayURLPayload` without forcing the DASH sub-DTOs
-    /// to implement `Encodable`.  Bypasses the `Decodable`
-    /// return contract.
+    /// Binary danmaku responses can also carry a JSON error envelope.
     func rawGet(
         baseURL: URL,
         path: String,
@@ -289,11 +267,13 @@ final class BilibiliAPIClient: @unchecked Sendable {
         let initial = try await session.data(for: request)
         let resolved: (Data, URLResponse)
         let initialStatus = (initial.1 as? HTTPURLResponse)?.statusCode
-        let initialCode: Int? = initialStatus == 200 ? Self.envelopeCode(of: initial.0) : nil
+        let initialCode = Self.envelopeCode(of: initial.0)
+        let resolvedCode: Int?
         if let initialStatus, initialStatus == 412 || initialStatus == 429 {
             try await Task.sleep(for: .milliseconds(1_200))
             resolved = try await session.data(for: request)
-        } else if signWithWBI, let initialCode,
+            resolvedCode = Self.envelopeCode(of: resolved.0)
+        } else if signWithWBI, initialStatus == 200, let initialCode,
                   initialCode == -403 || initialCode == -352 || initialCode == -101 {
             await wbiSigner.invalidate()
             request = try await buildSignedRequest(
@@ -304,15 +284,17 @@ final class BilibiliAPIClient: @unchecked Sendable {
                 referer: "https://www.bilibili.com"
             )
             resolved = try await session.data(for: request)
+            resolvedCode = Self.envelopeCode(of: resolved.0)
         } else {
             resolved = initial
+            resolvedCode = initialCode
         }
         let (data, response) = resolved
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
             throw BilibiliAPIError.http
         }
-        if let code = Self.envelopeCode(of: data), code != 0,
+        if let code = resolvedCode, code != 0,
            let envelope = try? JSONDecoder().decode(APIResponse<EmptyPayload>.self, from: data) {
             try envelope.requireOK()
         }
@@ -362,7 +344,7 @@ final class BilibiliAPIClient: @unchecked Sendable {
         }
 
         if signWithWBI {
-            items = try await wbiSigner.sign(queryItems: items, using: session)
+            items = try await wbiSigner.sign(queryItems: items)
         }
 
         var components = URLComponents(url: baseURL.appending(path: path), resolvingAgainstBaseURL: false)!
@@ -504,24 +486,32 @@ final class BilibiliAPIClient: @unchecked Sendable {
         return request
     }
 
-    /// Read the JSON `code` field out of a Bilibili envelope without
-    /// needing `T` to be decodable. Used by `get<T>` to detect -403
-    /// (the WBI drift signature) so it can refresh keys + retry once.
-    /// Returns `nil` for non-Bilibili payloads (raw images, error
-    /// pages, etc.) — caller treats that as "not a -403, do nothing".
-    private static func envelopeCode(of data: Data) -> Int? {
-        struct Envelope: Decodable { let code: Int? }
-        return (try? JSONDecoder().decode(Envelope.self, from: data))?.code
-            .flatMap { $0 }
+    private struct EnvelopeCode: Decodable {
+        let code: Int?
     }
 
-    // Internal visibility: the comment pipeline endpoints call
-    // `get(...)` directly to issue their requests. The method is
-    // unchanged — only the access modifier is widened so the
-    // endpoints (which live in `CommentPipeline.swift`) can reach
-    // it. The WBI sign retry path and the -403 / 风控 handling
-    // already live inside `get<T>`; the endpoints inherit that
-    // behavior for free.
+    private static func envelopeCode(of data: Data) -> Int? {
+        // The normal raw payload is protobuf. Only inspect possible JSON
+        // objects (including those with whitespace or a byte-order mark).
+        guard let first = data.first(where: { ![9, 10, 13, 32].contains($0) }),
+              first == 0x7B || first >= 0xEF || first == 0 else { return nil }
+        return (try? JSONDecoder().decode(EnvelopeCode.self, from: data))?.code
+    }
+
+    /// Read the status and typed payload from the same JSON parse. An
+    /// error body can have a different shape, so preserve its status even
+    /// when decoding the requested type fails.
+    private struct CheckedResponse<Body: Decodable>: Decodable {
+        let code: Int?
+        let body: Result<Body, Error>
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            code = (try? container.decode(EnvelopeCode.self))?.code
+            body = Result { try container.decode(Body.self) }
+        }
+    }
+
     func get<T: Decodable>(
         baseURL: URL,
         path: String,
@@ -613,9 +603,10 @@ final class BilibiliAPIClient: @unchecked Sendable {
         }
         let resolved: (Data, URLResponse)
         let initialStatus = (initial.1 as? HTTPURLResponse)?.statusCode
-        let initialCode: Int? = (initialStatus == 200)
-            ? Self.envelopeCode(of: initial.0)
-            : nil
+        var checked: CheckedResponse<T>?
+        if signWithWBI, initialStatus == 200 {
+            checked = try? decoder.decode(CheckedResponse<T>.self, from: initial.0)
+        }
         if let initialStatus, initialStatus == 412 || initialStatus == 429 {
             bpLog("GET \(request.url?.absoluteString ?? "?") returned HTTP \(initialStatus) — backoff 1.2s + retry once")
             // 412 风控 fires on fingerprint-less requests. Make sure
@@ -636,8 +627,9 @@ final class BilibiliAPIClient: @unchecked Sendable {
             }
             try await Task.sleep(for: .milliseconds(1_200))
             resolved = try await session.data(for: request)
-        } else if signWithWBI, let initialCode,
+        } else if let initialCode = checked?.code,
                   initialCode == -403 || initialCode == -352 || initialCode == -101 {
+            checked = nil
             bpLog("GET \(request.url?.absoluteString ?? "?") returned code \(initialCode) — refreshing WBI keys + retry once")
             await wbiSigner.invalidate()
             request = try await buildSignedRequest(
@@ -662,16 +654,13 @@ final class BilibiliAPIClient: @unchecked Sendable {
         // earlier in this function.
         let sentStatus = (response as? HTTPURLResponse)?.statusCode ?? -1
         bpLog("GET sent | path=\(path) status=\(sentStatus) bytes=\(data.count)")
-        // Diagnostic: when a WBI-signed call returns a non-zero
-        // envelope code that we *didn't* retry above, log it so
-        // the diagnostic report can show what the upstream
-        // actually returned.  Cheap (one JSON decode of an
-        // envelope) and confined to the failure path — successful
-        // responses stay quiet.
-        if signWithWBI,
-           let code = Self.envelopeCode(of: data),
-           code != 0 {
-            bpLog("GET \(request.url?.absoluteString ?? "?") returned envelope code \(code) — caller will see this as BilibiliAPIError")
+        if signWithWBI {
+            if checked == nil, (200..<300).contains(sentStatus) {
+                checked = try? decoder.decode(CheckedResponse<T>.self, from: data)
+            }
+            if let code = checked?.code, code != 0 {
+                bpLog("GET \(request.url?.absoluteString ?? "?") returned envelope code \(code)")
+            }
         }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -705,6 +694,7 @@ final class BilibiliAPIClient: @unchecked Sendable {
                     ])
         }
         do {
+            if let checked { return try checked.body.get() }
             return try decoder.decode(T.self, from: data)
         } catch {
             bpLog("decode failed for \(request.url?.absoluteString ?? "?"): \(error)\n  body: \(String(data: data.prefix(512), encoding: .utf8) ?? "<binary>")")
@@ -853,59 +843,34 @@ private actor WbiSigner {
     private let navURL = URL(string: "https://api.bilibili.com/x/web-interface/nav")!
     private var cachedKeys: CachedKeys?
 
-    /// Pre-fetched keys shared across all signer instances.
-    /// Populated by `WbiSigner.prewarm(using:)` from
-    /// `PaladalaApp.init()` so the first signed request
-    /// doesn't pay the `/x/web-interface/nav` round-trip.
-    /// Bypassed once the per-instance TTL cache is warm —
-    /// the instance cache is the source of truth for
-    /// staleness; the static cache is only the boot
-    /// speed-up.
-    private static let prewarmedKeys = Mutex<CachedKeys?>(nil)
+    private let session: URLSession
+    private var loading: Task<Void, Never>?
+    private var waiters: [UUID: CheckedContinuation<CachedKeys, Error>] = [:]
 
-    /// Best-effort boot-time fetch.  No-ops if the keys are
-    /// already populated or the network call fails — the
-    /// regular `loadKeys()` path will pick up the slack.
-    static func prewarm(using session: URLSession) async {
-        guard prewarmedKeys.withLock({ $0 == nil }) else { return }
+    init(session: URLSession) {
+        self.session = session
+    }
+
+    func prewarm() async {
         do {
-            var request = URLRequest(url: URL(string: "https://api.bilibili.com/x/web-interface/nav")!)
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
-            request.setValue(DeviceInfo.shared.userAgent, forHTTPHeaderField: "User-Agent")
-            let (data, _) = try await session.data(for: request)
-            let payload = try JSONDecoder().decode(WbiNavResponse.self, from: data)
-            let imgURL = payload.data.wbiImg.imgURL
-            let subURL = payload.data.wbiImg.subURL
-            prewarmedKeys.withLock {
-                $0 = CachedKeys(
-                    imgKey: imgURL.deletingPathExtension().lastPathComponent,
-                    subKey: subURL.deletingPathExtension().lastPathComponent,
-                    fetchedAt: Date()
-                )
-            }
-            bpLog("WbiSigner prewarm: keys cached")
+            _ = try await loadKeys()
         } catch {
-            // Non-fatal. First signed request will retry.
             bpLog("WbiSigner prewarm failed: \(error.localizedDescription)")
         }
     }
 
-    /// Drop the cached WBI keys. Used when the upstream tells us our
-    /// signature is no longer accepted (B站 rotates the img/sub keys on
-    /// a cadence that outpaces our per-instance cache). The next signed
-    /// request will re-fetch from `/x/web-interface/nav` and the
-    /// caller's retry will succeed.  Clears both the per-instance and
-    /// the boot-time static prewarm so a long-lived app can recover
-    /// without a relaunch.
     func invalidate() {
         cachedKeys = nil
-        Self.prewarmedKeys.withLock { $0 = nil }
+        // Reject late results from the old request, but keep its callers.
+        if let loading {
+            loading.cancel()
+            startLoading()
+        }
         bpLog("WbiSigner invalidated — keys will be re-fetched on next sign")
     }
 
-    func sign(queryItems: [URLQueryItem], using session: URLSession) async throws -> [URLQueryItem] {
-        let keys = try await loadKeys(using: session)
+    func sign(queryItems: [URLQueryItem]) async throws -> [URLQueryItem] {
+        let keys = try await loadKeys()
         let mixinKey = buildMixinKey(imgKey: keys.imgKey, subKey: keys.subKey)
         let timestamp = String(Int(Date().timeIntervalSince1970))
 
@@ -926,20 +891,59 @@ private actor WbiSigner {
         }
     }
 
-    private func loadKeys(using session: URLSession) async throws -> CachedKeys {
+    private func loadKeys() async throws -> CachedKeys {
+        try Task.checkCancellation()
         if let cachedKeys, Date().timeIntervalSince(cachedKeys.fetchedAt) < keyTTL {
             return cachedKeys
         }
-        // Lift the boot pre-warm into the per-instance cache
-        // before going to the network.  Static cache is only
-        // consulted when the instance cache is empty or
-        // expired — TTL still applies.
-        if let prewarmed = Self.prewarmedKeys.withLock({ $0 }),
-           Date().timeIntervalSince(prewarmed.fetchedAt) < keyTTL {
-            cachedKeys = prewarmed
-            return prewarmed
-        }
 
+        // Actor reentrancy allows the feed, search and launch prewarm to
+        // overlap at the network await. Each caller can leave independently.
+        let id = UUID()
+        let keys = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CachedKeys, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiters[id] = continuation
+                if loading == nil { startLoading() }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+        try Task.checkCancellation()
+        return keys
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let waiter = waiters.removeValue(forKey: id) else { return }
+        if waiters.isEmpty {
+            loading?.cancel()
+            loading = nil
+        }
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func startLoading() {
+        loading = Task {
+            let result: Result<CachedKeys, Error>
+            do {
+                result = .success(try await fetchKeys())
+            } catch {
+                result = .failure(error)
+            }
+            // Cancellation and replacement are serialized on this actor.
+            guard !Task.isCancelled else { return }
+            loading = nil
+            if case let .success(keys) = result { cachedKeys = keys }
+            let pending = waiters.values
+            waiters.removeAll()
+            for waiter in pending { waiter.resume(with: result) }
+        }
+    }
+
+    private func fetchKeys() async throws -> CachedKeys {
         var request = URLRequest(url: navURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
@@ -948,13 +952,11 @@ private actor WbiSigner {
         let payload = try JSONDecoder().decode(WbiNavResponse.self, from: data)
         let imgURL = payload.data.wbiImg.imgURL
         let subURL = payload.data.wbiImg.subURL
-        let keys = CachedKeys(
+        return CachedKeys(
             imgKey: imgURL.deletingPathExtension().lastPathComponent,
             subKey: subURL.deletingPathExtension().lastPathComponent,
             fetchedAt: Date()
         )
-        cachedKeys = keys
-        return keys
     }
 
     private func buildMixinKey(imgKey: String, subKey: String) -> String {

@@ -1,5 +1,42 @@
-import Foundation
 import Combine
+import Darwin
+import Foundation
+
+/// Both loggers append on the main actor. Overwrite the oldest slot in
+/// place and expose chronological indices for the log viewer and export.
+struct LogHistory<Element>: RandomAccessCollection {
+    private let capacity: Int
+    private var storage: [Element] = []
+    private var oldest = 0
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        self.capacity = capacity
+    }
+
+    var startIndex: Int { 0 }
+    var endIndex: Int { storage.count }
+
+    subscript(position: Int) -> Element {
+        precondition(indices.contains(position))
+        let index = oldest + position
+        return storage[index < capacity ? index : index - capacity]
+    }
+
+    mutating func append(_ value: Element) {
+        if storage.count < capacity {
+            storage.append(value)
+        } else {
+            storage[oldest] = value
+            oldest = (oldest + 1) % capacity
+        }
+    }
+
+    mutating func removeAll() {
+        storage.removeAll()
+        oldest = 0
+    }
+}
 
 /// DiagnosticLogger for iOS — specialised for tracing complex issues.
 ///
@@ -26,7 +63,7 @@ import Combine
 /// queue, so the file survives app restarts and force-quits.
 /// Rehydration takes up to 500 valid entries from the past 24 h.
 @MainActor
-final class DiagnosticLogger: ObservableObject {
+final class DiagnosticLogger: @preconcurrency ObservableObject {
     nonisolated static let shared = DiagnosticLogger(logFileURL: defaultLogFileURL)
 
     enum Category: String, CaseIterable {
@@ -82,10 +119,11 @@ final class DiagnosticLogger: ObservableObject {
         }
     }
 
-    @Published private(set) var events: [Event] = []
+    let objectWillChange = ObservableObjectPublisher()
+    private(set) var events = LogHistory<Event>(capacity: DiagnosticLogger.maxEvents)
     private var hasClearedHistory = false
     private let diskQueue: DispatchQueue
-    private let logFileURL: URL
+    private let logFile: LogFileWriter
     nonisolated private static let maxEvents = 500
     nonisolated private static let retentionInterval: TimeInterval = 24 * 3600
     nonisolated private static let defaultLogFileURL: URL = {
@@ -102,7 +140,7 @@ final class DiagnosticLogger: ObservableObject {
         logFileURL: URL,
         diskQueue: DispatchQueue = DispatchQueue(label: "Paladala.diaglog.disk", qos: .utility)
     ) {
-        self.logFileURL = logFileURL
+        self.logFile = LogFileWriter(url: logFileURL)
         self.diskQueue = diskQueue
         // Queue the read before callers can append to or delete this file.
         diskQueue.async { [weak self] in
@@ -117,7 +155,7 @@ final class DiagnosticLogger: ObservableObject {
     private func applyRehydrated(_ entries: [LogEntry]) {
         let available = Self.maxEvents - events.count
         guard !hasClearedHistory, available > 0, !entries.isEmpty else { return }
-        let history = entries.suffix(available).compactMap { entry -> Event? in
+        let restored = entries.suffix(available).compactMap { entry -> Event? in
             guard let category = Category(rawValue: entry.category) else { return nil }
             return Event(
                 timestamp: entry.timestamp,
@@ -126,7 +164,11 @@ final class DiagnosticLogger: ObservableObject {
                 details: entry.details
             )
         }
-        events = history + events
+        objectWillChange.send()
+        var merged = LogHistory<Event>(capacity: Self.maxEvents)
+        for event in restored { merged.append(event) }
+        for event in events { merged.append(event) }
+        events = merged
     }
 
     nonisolated private static func loadEventsFromDisk(at url: URL) -> [LogEntry] {
@@ -182,25 +224,31 @@ final class DiagnosticLogger: ObservableObject {
 
     func log(_ category: Category, _ message: String, details: [String: Any]? = nil) {
         let event = Event(timestamp: Date(), category: category, message: message, details: details)
+        record(event, persistedDetails: details?.mapValues { String(describing: $0) })
+    }
 
-        // Always forward to bpLog so the simple log buffer
-        // (which is exported via the existing "运行日志"
-        // path) gets a copy of every diag event. (PR-D will
-        // re-route bpLog via structured concurrency; this
-        // callsite is intentionally unchanged here.)
-        bpLog("[\(category.rawValue)] \(message) \(details ?? [:])")
+    fileprivate func log(_ category: Category, _ message: String, normalizedDetails: [String: String]?) {
+        let event = Event(timestamp: Date(), category: category, message: message, details: normalizedDetails)
+        record(event, persistedDetails: normalizedDetails)
+    }
+
+    private func record(_ event: Event, persistedDetails: [String: String]?) {
+        // The legacy log export also includes every structured event.
+        Logger.shared.log("[\(event.category.rawValue)] \(event.message) \(event.details ?? [:])")
         // Phase 2 fan-out to the Paladala Portal.  Fire-and-
         // forget; `ReporterGate.shouldReport(...)` decides
         // whether this category + details payload is interesting
         // enough to send (network / auth / playback / etc.,
         // with a recognisable error key in details).
-        ErrorSink.maybeReport(category: category, message: message, details: details)
+        ErrorSink.maybeReport(category: event.category, message: event.message, details: event.details)
 
-        appendToDisk(event: event)
+        let entry = LogEntry(
+            timestamp: event.timestamp, category: event.category.rawValue,
+            message: event.message, details: persistedDetails
+        )
+        diskQueue.async { [logFile] in logFile.append(entry) }
+        objectWillChange.send()
         events.append(event)
-        if events.count > Self.maxEvents {
-            events.removeFirst(events.count - Self.maxEvents)
-        }
     }
 
     /// Build the deep diagnostic report.  MUST be called from the
@@ -371,35 +419,76 @@ final class DiagnosticLogger: ObservableObject {
     @MainActor
     func clearHistory() {
         hasClearedHistory = true
-        diskQueue.async { [logFileURL] in
-            try? FileManager.default.removeItem(at: logFileURL)
-        }
+        diskQueue.async { [logFile] in logFile.clear() }
+        objectWillChange.send()
         events.removeAll()
     }
+}
 
-    // MARK: - disk persistence
+// MARK: - disk persistence
 
-    private func appendToDisk(event: Event) {
-        let entry = LogEntry(
-            timestamp: event.timestamp,
-            category: event.category.rawValue,
-            message: event.message,
-            details: event.details?.mapValues { String(describing: $0) }
-        )
-        diskQueue.async { [logFileURL] in
-            guard var line = try? JSONEncoder().encode(entry) else { return }
-            line.append(0x0A)  // '\n'
-            if let handle = try? FileHandle(forWritingTo: logFileURL) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: line)
-            } else {
-                try? FileManager.default.createDirectory(
-                    at: logFileURL.deletingLastPathComponent(), withIntermediateDirectories: true
-                )
-                try? line.write(to: logFileURL)
+/// Mutable state is confined to the logger's serial disk queue. Each entry
+/// is written as it arrives so a force-quit has no buffered batch to lose.
+private final class LogFileWriter: @unchecked Sendable {
+    private let url: URL
+    private lazy var encoder = JSONEncoder()
+    private var handle: FileHandle?
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    func append(_ entry: LogEntry) {
+        guard var line = try? encoder.encode(entry) else { return }
+        line.append(0x0A)
+        if handle == nil { handle = openForAppending() }
+        do {
+            try handle?.write(contentsOf: line)
+        } catch {
+            closeHandle()
+        }
+    }
+
+    func clear() {
+        closeHandle()
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func openForAppending() -> FileHandle? {
+        func openFile() -> Int32 {
+            url.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return -1 }
+                return Darwin.open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, S_IRUSR | S_IWUSR)
             }
         }
+        var descriptor = openFile()
+        if descriptor < 0, errno == ENOENT {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            descriptor = openFile()
+        }
+        guard descriptor >= 0 else { return nil }
+
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            // Isolate a partial final entry left by an interrupted write. A
+            // valid entry missing only its newline remains readable as well.
+            let end = try handle.seekToEnd()
+            if end > 0 {
+                try handle.seek(toOffset: end - 1)
+                if try handle.read(upToCount: 1)?.first != 0x0A {
+                    try handle.write(contentsOf: Data([0x0A]))
+                }
+            }
+            return handle
+        } catch {
+            try? handle.close()
+            return nil
+        }
+    }
+
+    private func closeHandle() {
+        try? handle?.close()
+        handle = nil
     }
 }
 
@@ -424,6 +513,6 @@ func diagLog(_ category: DiagnosticLogger.Category, _ message: String, details: 
     // the caller does not await the log append.
     let sendableDetails = details?.mapValues { String(describing: $0) }
     Task { @MainActor in
-        DiagnosticLogger.shared.log(category, message, details: sendableDetails)
+        DiagnosticLogger.shared.log(category, message, normalizedDetails: sendableDetails)
     }
 }

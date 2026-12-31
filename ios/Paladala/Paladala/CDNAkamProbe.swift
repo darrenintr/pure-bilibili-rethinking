@@ -91,9 +91,25 @@ enum TLSHandshakeProbe {
         let started = ContinuousClock.now
         let latch = ResumeLatch()
         return await withCheckedContinuation { (continuation: CheckedContinuation<TLSProbeResult, Never>) in
+            let timeoutTask = Task {
+                do {
+                    try await Task.sleep(for: .seconds(timeout))
+                } catch {
+                    return
+                }
+                if latch.tryResume({}) {
+                    connection.cancel()
+                    continuation.resume(returning: TLSProbeResult(
+                        host: host,
+                        latencyMs: nil, statusCode: nil,
+                        error: "timed out after \(Int(timeout))s"
+                    ))
+                }
+            }
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
+                    timeoutTask.cancel()
                     let elapsed = ContinuousClock.now - started
                     let ms = Int(
                         elapsed.components.seconds * 1_000
@@ -114,6 +130,7 @@ enum TLSHandshakeProbe {
                         ))
                     }
                 case .failed(let err):
+                    timeoutTask.cancel()
                     connection.cancel()
                     _ = latch.tryResume {
                         continuation.resume(returning: TLSProbeResult(
@@ -131,27 +148,12 @@ enum TLSHandshakeProbe {
                     break
                 }
             }
-            let timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if latch.tryResume({}) {
-                    connection.cancel()
-                    continuation.resume(returning: TLSProbeResult(
-                        host: host,
-                        latencyMs: nil, statusCode: nil,
-                        error: "timed out after \(Int(timeout))s"
-                    ))
-                }
-            }
             // Start the connection. The stateUpdateHandler
             // will fire on the queue below, dispatching
             // continuation resumes onto a known queue (the
             // default `.global()` is fine for a probe — we
             // don't care which executor picks up the resume).
             connection.start(queue: .global())
-            // `connection` is captured by the closures above;
-            // keep the lifetime alive until at least one of
-            // them has fired.
-            _ = timeoutTask
         }
     }
 }

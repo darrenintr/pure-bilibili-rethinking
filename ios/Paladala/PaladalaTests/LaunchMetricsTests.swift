@@ -41,8 +41,44 @@ final class LaunchMetricsTests: XCTestCase {
     }
 }
 
+final class CDNMeasurementTests: XCTestCase {
+    private actor Counter {
+        private var running = 0
+        private(set) var peak = 0
+
+        func probe(_ node: CDNManager.Node) async -> CDNManager.SpeedResult {
+            running += 1
+            peak = max(peak, running)
+            try? await Task.sleep(for: .milliseconds(5))
+            running -= 1
+            return CDNManager.SpeedResult(node: node, latencyMs: Int(node.host), statusCode: nil, error: nil)
+        }
+    }
+
+    func testLargeListBoundsConcurrencyAndReturnsEveryNodeByLatency() async {
+        let counter = Counter()
+        let nodes = (1...49).reversed().map { CDNManager.Node(host: String($0), region: "fixture") }
+        let results = await CDNManager.measure(nodes: nodes) { await counter.probe($0) }
+        let peak = await counter.peak
+        XCTAssertLessThanOrEqual(peak, 16)
+        XCTAssertGreaterThan(peak, 1)
+        XCTAssertEqual(results.map(\.node), Array(nodes.reversed()))
+    }
+}
+
 @MainActor
 final class DiagnosticLoggerTests: XCTestCase {
+    func testLogHistorySupportsSuffixReverseAndClearAfterWrapping() {
+        var history = LogHistory<Int>(capacity: 3)
+        for number in 1...8 { history.append(number) }
+        XCTAssertEqual(Array(history.suffix(2)), [7, 8])
+        XCTAssertEqual(Array(history.reversed()), [8, 7, 6])
+        history.removeAll()
+        XCTAssertTrue(history.isEmpty)
+        history.append(9)
+        XCTAssertEqual(Array(history), [9])
+    }
+
     func test_rehydratesLast500ValidRecentEntriesAcrossBlocks() async throws {
         let (url, diskQueue) = makeLogDestination()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -108,6 +144,45 @@ final class DiagnosticLoggerTests: XCTestCase {
         let reloaded = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
         await flush(diskQueue)
         XCTAssertEqual(reloaded.events.map(\.message), ["after clear"])
+    }
+
+    func test_wrappedHistoryRetainsNewestEventsInOrderWithoutDroppingDiskEntries() async throws {
+        let (url, diskQueue) = makeLogDestination()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let logger = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+
+        for index in 0..<503 {
+            logger.log(.playback, "segment \(index)", details: ["index": index])
+        }
+
+        let expected = (3..<503).map { "segment \($0)" }
+        XCTAssertEqual(logger.events.map(\.message), expected)
+        XCTAssertEqual(logger.events.last?.details?["index"] as? Int, 502)
+        await flush(diskQueue)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8).split(separator: "\n").count, 503)
+
+        let reloaded = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        await flush(diskQueue)
+        XCTAssertEqual(reloaded.events.map(\.message), expected)
+        XCTAssertEqual(reloaded.events.last?.details?["index"] as? String, "502")
+    }
+
+    func test_appendIsolatesPartialEntryAfterAnInterruptedWrite() async throws {
+        let (url, diskQueue) = makeLogDestination()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = try entry("before interruption")
+        data.append(contentsOf: "\n{\"message\":\"partial".utf8)
+        try data.write(to: url)
+
+        let logger = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        logger.log(.proxy, "first after recovery")
+        logger.log(.proxy, "second after recovery")
+        let reloaded = DiagnosticLogger(logFileURL: url, diskQueue: diskQueue)
+        await flush(diskQueue)
+
+        let expected = ["before interruption", "first after recovery", "second after recovery"]
+        XCTAssertEqual(logger.events.map(\.message), expected)
+        XCTAssertEqual(reloaded.events.map(\.message), expected)
     }
 
     private func makeLogDestination() -> (URL, DispatchQueue) {

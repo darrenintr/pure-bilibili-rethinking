@@ -1,4 +1,5 @@
 import ImageIO
+import os
 import SwiftUI
 
 extension RandomAccessCollection where Element: Identifiable {
@@ -148,10 +149,7 @@ struct VideoCard: View {
             .fill(.clear)
             .aspectRatio(16 / 10, contentMode: .fit)
             .frame(maxWidth: .infinity)
-            .overlay(
-                CoverImage(url: video.coverURL)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            )
+            .overlay { FeedCoverImage(url: video.coverURL) }
             .clipped()
     }
 }
@@ -204,7 +202,7 @@ struct LiveRoomCard: View {
                 Rectangle()
                     .fill(.clear)
                     .aspectRatio(16 / 10, contentMode: .fit)
-                    .overlay { CoverImage(url: room.coverURL) }
+                    .overlay { FeedCoverImage(url: room.coverURL) }
                     .clipShape(RoundedRectangle(cornerRadius: PaladalaTheme.cardRadius, style: .continuous))
                     .overlay(alignment: .topLeading) {
                         Text("直播中")
@@ -249,9 +247,24 @@ struct CoverImage: View {
     }
 }
 
+/// Used inside the card's fixed cover box, whose layout does not depend on the image.
+private struct FeedCoverImage: View {
+    let url: URL?
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        GeometryReader { geometry in
+            let fillSize = CoverImagePipeline.FillSize(points: geometry.size, scale: displayScale)
+            ResilientImage(url: fillSize == nil ? nil : url, fillSize: fillSize)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
 struct ResilientImage: View {
     let url: URL?
     var maximumPixelSize: Int = 720
+    var fillSize: CoverImagePipeline.FillSize? = nil
 
     private struct Resolution {
         let request: CoverImagePipeline.Request
@@ -259,34 +272,51 @@ struct ResilientImage: View {
     }
 
     @State private var resolution: Resolution?
+    @State private var hasDisappeared = false
 
     var body: some View {
-        let request = url.map { CoverImagePipeline.Request(url: $0, maximumPixelSize: maximumPixelSize) }
+        let request = (hasDisappeared ? nil : url).map {
+            CoverImagePipeline.Request(url: $0, maximumPixelSize: maximumPixelSize, fillSize: fillSize)
+        }
         let current = resolution?.request == request ? resolution : nil
+        let image = current?.image ?? (fillSize != nil ? request.flatMap {
+            CoverImagePipeline.shared.cachedImage(for: $0)
+        } : nil)
 
         ZStack {
             Rectangle()
                 .fill(Color(uiColor: .tertiarySystemGroupedBackground))
-            if let image = current?.image {
+            if let image {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
                     .clipped()
-            } else if request == nil || current != nil {
+            } else if !hasDisappeared && (request == nil || current != nil) {
                 Image(systemName: "photo")
                     .font(.title3)
                     .foregroundStyle(.secondary)
-            } else {
+            } else if fillSize == nil {
+                // A grid uses its static placeholder while loading. Avoid
+                // creating an animated indicator for every passing card.
                 ProgressView()
             }
         }
         .task(id: request) {
             await load(for: request)
         }
+        .onAppear {
+            if hasDisappeared { hasDisappeared = false }
+        }
+        .onDisappear {
+            guard fillSize != nil else { return }
+            // Lazy grids can keep row state after the row leaves the screen.
+            hasDisappeared = true
+            resolution = nil
+        }
     }
 
     private func load(for request: CoverImagePipeline.Request?) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !hasDisappeared else { return }
         if let resolution {
             // A lazy cell can reappear with the same resolved image.
             if resolution.request != request {
@@ -302,12 +332,13 @@ struct ResilientImage: View {
             do {
                 let image = try await CoverImagePipeline.shared.image(for: request)
                 try Task.checkCancellation()
+                guard !hasDisappeared else { return }
                 resolution = Resolution(request: request, image: image)
                 return
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !hasDisappeared else { return }
                 if attempt < maxAttempts {
                     try? await Task.sleep(for: .milliseconds(250 * attempt))
                 }
@@ -318,24 +349,59 @@ struct ResilientImage: View {
 }
 
 actor CoverImagePipeline {
-    static let shared: CoverImagePipeline = {
-        let session = makeSession()
-        return CoverImagePipeline { request in
-            try await fetchImage(for: request, session: session)
+    static let shared = CoverImagePipeline { request in
+        try await fetchImage(for: request, session: session, decoder: decoder)
+    }
+
+    struct FillSize: Hashable, Sendable {
+        let width: Int
+        let height: Int
+
+        init?(points: CGSize, scale: CGFloat) {
+            let pixelWidth = points.width * scale
+            let pixelHeight = points.height * scale
+            guard pixelWidth.isFinite, pixelWidth > 0, pixelHeight.isFinite, pixelHeight > 0 else {
+                return nil
+            }
+
+            // Round up so small layout changes share decoded covers without upscaling them.
+            let bucket: CGFloat = 32
+            width = Int((min(pixelWidth, 1_200) / bucket).rounded(.up) * bucket)
+            height = Int((min(pixelHeight, 1_200) / bucket).rounded(.up) * bucket)
         }
-    }()
+    }
 
     struct Request: Hashable, Sendable {
         let url: URL
         let maximumPixelSize: Int
+        let fillSize: FillSize?
 
-        init(url: URL, maximumPixelSize: Int) {
+        init(url: URL, maximumPixelSize: Int, fillSize: FillSize? = nil) {
+            let limit = min(1_200, max(96, maximumPixelSize))
             self.url = url
-            self.maximumPixelSize = min(1_200, max(96, maximumPixelSize))
+            self.maximumPixelSize = limit
+            self.fillSize = fillSize.flatMap { max($0.width, $0.height) < limit ? $0 : nil }
+        }
+
+        /// Only unsigned archive JPEGs support this feed-specific crop.
+        /// Leave signed URLs, pre-sized images and non-feed artwork intact.
+        var feedThumbnailURL: URL? {
+            guard let fillSize, url.scheme == "https",
+                  let host = url.host, ["i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"].contains(host),
+                  url.query == nil, url.fragment == nil, url.port == nil,
+                  url.path.hasPrefix("/bfs/archive/"), !url.path.contains("@"),
+                  url.pathExtension.lowercased() == "jpg" else { return nil }
+            // Exact 16:10 centre crop, rounded up to cover both pixel buckets.
+            let units = max((fillSize.width + 7) / 8, (fillSize.height + 4) / 5)
+            guard units * 8 <= maximumPixelSize else { return nil }
+            return URL(string: url.absoluteString + "@\(units * 8)w_\(units * 5)h_1c.jpg")
         }
 
         var cacheKey: NSString {
-            "\(url.absoluteString)#px=\(maximumPixelSize)" as NSString
+            if let fillSize {
+                return "\(url.absoluteString)#px=\(maximumPixelSize):\(fillSize.width)x\(fillSize.height)" as NSString
+            }
+            return "\(url.absoluteString)#px=\(maximumPixelSize)" as NSString
         }
     }
 
@@ -345,20 +411,28 @@ actor CoverImagePipeline {
         var waiters: [UUID: CheckedContinuation<UIImage, Error>]
     }
 
-    private let memoryCache = NSCache<NSString, UIImage>()
+    // NSCache supports concurrent reads and writes. Its configuration is set once.
+    private final class DecodedCache: @unchecked Sendable {
+        let images = NSCache<NSString, UIImage>()
+    }
+
+    private nonisolated let memoryCache = DecodedCache()
     private let fetch: @Sendable (Request) async throws -> UIImage
     private var inFlight: [Request: Flight] = [:]
+    private static let hasLimitedMemory = ProcessInfo.processInfo.physicalMemory <= 4 * 1_024 * 1_024 * 1_024
+    private static let session = makeSession()
+    private static let decoder = CoverImageDecoder(maximumConcurrentDecodes: hasLimitedMemory ? 2 : 4)
 
     init(fetch: @escaping @Sendable (Request) async throws -> UIImage) {
         self.fetch = fetch
-        memoryCache.countLimit = 240
-        memoryCache.totalCostLimit = 96 * 1_024 * 1_024
+        memoryCache.images.countLimit = 240
+        memoryCache.images.totalCostLimit = (Self.hasLimitedMemory ? 32 : 96) * 1_024 * 1_024
     }
 
     private static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
         configuration.urlCache = URLCache(
-            memoryCapacity: 32 * 1_024 * 1_024,
+            memoryCapacity: (Self.hasLimitedMemory ? 8 : 32) * 1_024 * 1_024,
             diskCapacity: 256 * 1_024 * 1_024
         )
         configuration.requestCachePolicy = .returnCacheDataElseLoad
@@ -372,12 +446,13 @@ actor CoverImagePipeline {
         return URLSession(configuration: configuration)
     }
 
+    nonisolated func cachedImage(for request: Request) -> UIImage? {
+        memoryCache.images.object(forKey: request.cacheKey)
+    }
+
     func image(for request: Request) async throws -> UIImage {
         try Task.checkCancellation()
-        if let cached = memoryCache.object(forKey: request.cacheKey) {
-            return cached
-        }
-
+        if let cached = cachedImage(for: request) { return cached }
         let waiterID = UUID()
         let image = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<UIImage, Error>) in
@@ -385,7 +460,7 @@ actor CoverImagePipeline {
                     waiter.resume(throwing: CancellationError())
                     return
                 }
-                if let cached = memoryCache.object(forKey: request.cacheKey) {
+                if let cached = cachedImage(for: request) {
                     waiter.resume(returning: cached)
                     return
                 }
@@ -432,18 +507,34 @@ actor CoverImagePipeline {
 
         if case .success(let image) = result {
             let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
-            memoryCache.setObject(image, forKey: request.cacheKey, cost: cost)
+            memoryCache.images.setObject(image, forKey: request.cacheKey, cost: cost)
         }
         for waiter in flight.waiters.values {
             waiter.resume(with: result)
         }
     }
 
-    nonisolated private static func fetchImage(
+    nonisolated static func fetchImage(
         for imageRequest: Request,
-        session: URLSession
+        session: URLSession,
+        decoder: CoverImageDecoder
     ) async throws -> UIImage {
-        var request = URLRequest(url: imageRequest.url)
+        if let thumbnail = imageRequest.feedThumbnailURL {
+            do {
+                return try await fetchImage(at: thumbnail, for: imageRequest, session: session, decoder: decoder)
+            } catch let error as URLError where error.code == .badServerResponse || error.code == .cannotDecodeContentData {
+                // A mirror may not support transformations. Retry the
+                // original through the same coalesced, cancellable flight.
+                try Task.checkCancellation()
+            }
+        }
+        return try await fetchImage(at: imageRequest.url, for: imageRequest, session: session, decoder: decoder)
+    }
+
+    nonisolated private static func fetchImage(
+        at url: URL, for imageRequest: Request, session: URLSession, decoder: CoverImageDecoder
+    ) async throws -> UIImage {
+        var request = URLRequest(url: url)
         request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
@@ -457,19 +548,10 @@ actor CoverImagePipeline {
             throw URLError(.badServerResponse)
         }
 
-        guard let decoded = Self.downsample(
-            data: data,
-            maximumPixelSize: imageRequest.maximumPixelSize
-        ) else {
-            throw URLError(.cannotDecodeContentData)
-        }
-        return decoded
+        return try await decoder.image(data: data, for: imageRequest)
     }
 
-    nonisolated private static func downsample(
-        data: Data,
-        maximumPixelSize: Int
-    ) -> UIImage? {
+    nonisolated static func downsample(data: Data, for request: Request) -> UIImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
             return nil
@@ -479,13 +561,89 @@ actor CoverImagePipeline {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize
+            kCGImageSourceThumbnailMaxPixelSize: thumbnailPixelSize(for: request, source: source)
         ] as CFDictionary
 
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
             return nil
         }
         return UIImage(cgImage: image)
+    }
+
+    nonisolated private static func thumbnailPixelSize(for request: Request, source: CGImageSource) -> Int {
+        guard let target = request.fillSize,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0 else {
+            return request.maximumPixelSize
+        }
+
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let swapsAxes = (5...8).contains(orientation)
+        let orientedWidth = CGFloat(swapsAxes ? height : width)
+        let orientedHeight = CGFloat(swapsAxes ? width : height)
+        let scale = max(CGFloat(target.width) / orientedWidth, CGFloat(target.height) / orientedHeight)
+        let longestEdge = (max(orientedWidth, orientedHeight) * scale).rounded(.up)
+        return Int(min(CGFloat(request.maximumPixelSize), max(96, longestEdge)))
+    }
+}
+
+final class CoverImageDecoder: Sendable {
+    private enum PendingDecode: Sendable {
+        case waiting
+        case queued(Data, CheckedContinuation<UIImage, Error>)
+        case taken
+
+        mutating func take() -> (Data, CheckedContinuation<UIImage, Error>)? {
+            defer { self = .taken }
+            guard case .queued(let data, let continuation) = self else { return nil }
+            return (data, continuation)
+        }
+    }
+
+    private let queue: OperationQueue
+    private let downsample: @Sendable (Data, CoverImagePipeline.Request) -> UIImage?
+
+    init(
+        maximumConcurrentDecodes: Int,
+        downsample: @escaping @Sendable (Data, CoverImagePipeline.Request) -> UIImage? = CoverImagePipeline.downsample
+    ) {
+        queue = OperationQueue()
+        queue.name = "Paladala.CoverImageDecoder"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = maximumConcurrentDecodes
+        self.downsample = downsample
+    }
+
+    func image(data: Data, for request: CoverImagePipeline.Request) async throws -> UIImage {
+        let pending = OSAllocatedUnfairLock(initialState: PendingDecode.waiting)
+        let image = try await withTaskCancellationHandler {
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UIImage, Error>) in
+                let enqueued = pending.withLock { state in
+                    guard case .waiting = state else { return false }
+                    state = .queued(data, continuation)
+                    return true
+                }
+                guard enqueued else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                queue.addOperation { [downsample] in
+                    guard let (data, continuation) = pending.withLock({ $0.take() }) else { return }
+                    let image = autoreleasepool { downsample(data, request) }
+                    if let image {
+                        continuation.resume(returning: image)
+                    } else {
+                        continuation.resume(throwing: URLError(.cannotDecodeContentData))
+                    }
+                }
+            }
+        } onCancel: {
+            // A queued operation keeps only the empty slot after cancellation.
+            pending.withLock { $0.take() }?.1.resume(throwing: CancellationError())
+        }
+        try Task.checkCancellation()
+        return image
     }
 }
 

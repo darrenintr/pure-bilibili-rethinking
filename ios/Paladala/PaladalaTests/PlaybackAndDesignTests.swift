@@ -1,10 +1,13 @@
 import AVFoundation
 import AVKit
 import Combine
+import ImageIO
 import UIKit
 import SwiftUI
 import Foundation
 import Network
+import os
+import UniformTypeIdentifiers
 import XCTest
 @testable import Paladala
 
@@ -684,7 +687,9 @@ final class CoverImagePipelineTests: XCTestCase {
         let large = CoverImagePipeline.Request(url: url, maximumPixelSize: 720)
         let other = CoverImagePipeline.Request(url: url.appendingPathComponent("other"), maximumPixelSize: 96)
 
+        XCTAssertNil(pipeline.cachedImage(for: small))
         let smallImage = try await pipeline.image(for: small)
+        XCTAssertTrue(pipeline.cachedImage(for: clamped) === smallImage)
         let cached = try await pipeline.image(for: clamped)
         let largeImage = try await pipeline.image(for: large)
         let otherImage = try await pipeline.image(for: other)
@@ -694,6 +699,187 @@ final class CoverImagePipelineTests: XCTestCase {
         XCTAssertFalse(smallImage === largeImage)
         XCTAssertFalse(smallImage === otherImage)
         XCTAssertEqual(requests, [small, large, other])
+    }
+
+    func testFeedCoverCacheBucketsNearbyFramesAndSharesFullSizeCovers() async throws {
+        let log = CoverFetchLog()
+        let pipeline = CoverImagePipeline { request in
+            _ = await log.record(request)
+            return UIImage()
+        }
+        let url = URL(string: "https://example.invalid/cover")!
+
+        func request(width: CGFloat, scale: CGFloat = 2) -> CoverImagePipeline.Request {
+            let fillSize = CoverImagePipeline.FillSize(
+                points: CGSize(width: width, height: width * 10 / 16),
+                scale: scale
+            )
+            return CoverImagePipeline.Request(url: url, maximumPixelSize: 720, fillSize: fillSize)
+        }
+
+        let small = request(width: 188)
+        let nearby = request(width: 189)
+        let retina = request(width: 188, scale: 3)
+        let wide = request(width: 400)
+        let full = CoverImagePipeline.Request(url: url, maximumPixelSize: 720)
+        let smallImage = try await pipeline.image(for: small)
+        let nearbyImage = try await pipeline.image(for: nearby)
+        let retinaImage = try await pipeline.image(for: retina)
+        let wideImage = try await pipeline.image(for: wide)
+        let fullImage = try await pipeline.image(for: full)
+        let requests = await log.requests
+
+        XCTAssertTrue(smallImage === nearbyImage)
+        XCTAssertFalse(smallImage === retinaImage)
+        XCTAssertTrue(wideImage === fullImage)
+        XCTAssertEqual(requests, [small, retina, full])
+    }
+
+    func testFeedThumbnailURLOnlyTransformsUnsignedArchiveJPEGs() throws {
+        let fillSize = try XCTUnwrap(CoverImagePipeline.FillSize(
+            points: CGSize(width: 188, height: 117), scale: 2
+        ))
+        for host in ["i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"] {
+            let url = try XCTUnwrap(URL(string: "https://\(host)/bfs/archive/cover.jpg"))
+            let request = CoverImagePipeline.Request(url: url, maximumPixelSize: 720, fillSize: fillSize)
+            XCTAssertEqual(request.feedThumbnailURL?.absoluteString, "\(url.absoluteString)@416w_260h_1c.jpg")
+            XCTAssertNil(CoverImagePipeline.Request(url: url, maximumPixelSize: 720).feedThumbnailURL)
+            XCTAssertNil(CoverImagePipeline.Request(url: url, maximumPixelSize: 415, fillSize: fillSize).feedThumbnailURL)
+        }
+
+        let excluded = [
+            "http://i0.hdslb.com/bfs/archive/cover.jpg",
+            "https://i3.hdslb.com/bfs/archive/cover.jpg",
+            "https://i0.hdslb.com.invalid/bfs/archive/cover.jpg",
+            "https://i0.hdslb.com:444/bfs/archive/cover.jpg",
+            "https://i0.hdslb.com/bfs/avatar/cover.jpg",
+            "https://i0.hdslb.com/bfs/archive-other/cover.jpg",
+            "https://i0.hdslb.com/bfs/archive/cover.png",
+            "https://i0.hdslb.com/bfs/archive/cover.jpg?sign=fixture",
+            "https://i0.hdslb.com/bfs/archive/cover.jpg#fragment",
+            "https://i0.hdslb.com/bfs/archive/cover.jpg@480w_300h_1c.jpg"
+        ]
+        for value in excluded {
+            let url = try XCTUnwrap(URL(string: value))
+            let request = CoverImagePipeline.Request(url: url, maximumPixelSize: 720, fillSize: fillSize)
+            XCTAssertNil(request.feedThumbnailURL, value)
+        }
+    }
+
+    func testFeedCoverFallsBackOnlyWhenTheThumbnailIsRejectedOrUndecodable() async throws {
+        let fixture = try coverJPEG(orientation: 1)
+        let invalidImage = Data("invalid image".utf8)
+        let decoder = CoverImageDecoder(maximumConcurrentDecodes: 1)
+
+        for (status, data, expectsFallback) in [(403, fixture, true), (200, invalidImage, true), (200, fixture, false)] {
+            let request = try thumbnailRequest()
+            let thumbnail = try XCTUnwrap(request.feedThumbnailURL)
+            let urls = [thumbnail, request.url]
+            let observed = OSAllocatedUnfairLock(initialState: [URL]())
+            let session = CoverThumbnailProtocol.makeSession(for: urls) { stub, url in
+                observed.withLock { $0.append(url) }
+                stub.respond(status: url == thumbnail ? status : 200, data: url == thumbnail ? data : fixture)
+            }
+            defer {
+                session.invalidateAndCancel()
+                CoverThumbnailProtocol.removeHandlers(for: urls)
+            }
+
+            let image = try await CoverImagePipeline.fetchImage(for: request, session: session, decoder: decoder)
+            XCTAssertNotNil(image.cgImage)
+            XCTAssertEqual(observed.withLock { $0 }, expectsFallback ? urls : [thumbnail])
+        }
+    }
+
+    func testCancelledFeedThumbnailDoesNotRequestTheOriginal() async throws {
+        let request = try thumbnailRequest()
+        let thumbnail = try XCTUnwrap(request.feedThumbnailURL)
+        let urls = [thumbnail, request.url]
+        let started = XCTestExpectation(description: "Thumbnail request started")
+        let observed = OSAllocatedUnfairLock(initialState: [URL]())
+        let session = CoverThumbnailProtocol.makeSession(for: urls) { stub, url in
+            observed.withLock { $0.append(url) }
+            if url == thumbnail {
+                started.fulfill()
+            } else {
+                stub.respond(status: 500, data: Data())
+            }
+        }
+        defer {
+            session.invalidateAndCancel()
+            CoverThumbnailProtocol.removeHandlers(for: urls)
+        }
+        let decoder = CoverImageDecoder(maximumConcurrentDecodes: 1)
+        let task = Task { try await CoverImagePipeline.fetchImage(for: request, session: session, decoder: decoder) }
+        defer { task.cancel() }
+        let result = await XCTWaiter.fulfillment(of: [started], timeout: 5)
+        XCTAssertEqual(result, .completed)
+        guard result == .completed else { return }
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            XCTFail("The cancelled thumbnail request returned an image")
+        } catch is CancellationError {
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cancelled)
+        }
+        XCTAssertEqual(observed.withLock { $0 }, [thumbnail])
+    }
+
+    private func thumbnailRequest() throws -> CoverImagePipeline.Request {
+        let url = try XCTUnwrap(URL(string: "https://i0.hdslb.com/bfs/archive/\(UUID().uuidString).jpg"))
+        let fillSize = try XCTUnwrap(CoverImagePipeline.FillSize(
+            points: CGSize(width: 188, height: 117), scale: 2
+        ))
+        return CoverImagePipeline.Request(url: url, maximumPixelSize: 720, fillSize: fillSize)
+    }
+
+    func testFeedCoverDecodesEnoughPixelsForLandscapeAndEXIFRotatedCrops() throws {
+        let url = URL(string: "https://example.invalid/cover")!
+        let fillSize = try XCTUnwrap(CoverImagePipeline.FillSize(
+            points: CGSize(width: 188, height: 117),
+            scale: 2
+        ))
+        let request = CoverImagePipeline.Request(url: url, maximumPixelSize: 720, fillSize: fillSize)
+        let fullRequest = CoverImagePipeline.Request(url: url, maximumPixelSize: 720)
+        let landscape = try coverJPEG(orientation: 1)
+        let portrait = try coverJPEG(orientation: 6)
+        let landscapeImage = try XCTUnwrap(CoverImagePipeline.downsample(data: landscape, for: request)?.cgImage)
+        let fullImage = try XCTUnwrap(CoverImagePipeline.downsample(data: landscape, for: fullRequest)?.cgImage)
+        let portraitImage = try XCTUnwrap(CoverImagePipeline.downsample(data: portrait, for: request)?.cgImage)
+
+        XCTAssertGreaterThanOrEqual(landscapeImage.width, fillSize.width)
+        XCTAssertGreaterThanOrEqual(landscapeImage.height, fillSize.height)
+        XCTAssertLessThan(landscapeImage.bytesPerRow * landscapeImage.height, fullImage.bytesPerRow * fullImage.height)
+        XCTAssertGreaterThanOrEqual(portraitImage.width, fillSize.width)
+        XCTAssertGreaterThan(portraitImage.height, portraitImage.width)
+        XCTAssertLessThan(portraitImage.height, fullImage.width)
+    }
+
+    private func coverJPEG(orientation: Int) throws -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let size = CGSize(width: 1_440, height: 810)
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
+            data,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ))
+        CGImageDestinationAddImage(
+            destination,
+            try XCTUnwrap(image.cgImage),
+            [kCGImagePropertyOrientation: orientation] as CFDictionary
+        )
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
     }
 
     func testLastWaiterCancellationStopsTheFetchAndAllowsARetry() async throws {
@@ -739,6 +925,133 @@ final class CoverImagePipelineTests: XCTestCase {
         let requests = await log.requests
         XCTAssertTrue(replacement === cached)
         XCTAssertEqual(requests, [request, request])
+    }
+
+    func testCoverDecoderBoundsConcurrentImageIOWork() async throws {
+        let counts = OSAllocatedUnfairLock(initialState: (active: 0, peak: 0, total: 0))
+        let decoder = CoverImageDecoder(maximumConcurrentDecodes: 2) { _, _ in
+            counts.withLock {
+                $0.active += 1
+                $0.peak = max($0.peak, $0.active)
+                $0.total += 1
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+            counts.withLock { $0.active -= 1 }
+            return UIImage()
+        }
+        let request = CoverImagePipeline.Request(
+            url: URL(string: "https://example.invalid/cover")!,
+            maximumPixelSize: 720
+        )
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask { _ = try await decoder.image(data: Data(), for: request) }
+            }
+            try await group.waitForAll()
+        }
+
+        let result = counts.withLock { $0 }
+        XCTAssertEqual(result.total, 8)
+        XCTAssertEqual(result.active, 0)
+        XCTAssertLessThanOrEqual(result.peak, 2)
+    }
+
+    func testCoverDecoderSkipsCancelledWorkAndStillReportsInvalidData() async throws {
+        let firstStarted = XCTestExpectation(description: "First decode started")
+        let nextSubmitted = XCTestExpectation(description: "Next decode submitted")
+        let nextFinished = XCTestExpectation(description: "Cancelled decode finished without waiting for the active one")
+        let finishFirst = DispatchSemaphore(value: 0)
+        let decodedInputs = OSAllocatedUnfairLock(initialState: [Data]())
+        let firstInput = Data([1])
+        let cancelledInput = Data([2])
+        let invalidInput = Data([3])
+        let decoder = CoverImageDecoder(maximumConcurrentDecodes: 1) { data, _ in
+            decodedInputs.withLock { $0.append(data) }
+            if data == firstInput {
+                firstStarted.fulfill()
+                _ = finishFirst.wait(timeout: .now() + 5)
+            }
+            return data == invalidInput ? nil : UIImage()
+        }
+        let request = CoverImagePipeline.Request(
+            url: URL(string: "https://example.invalid/cover")!,
+            maximumPixelSize: 720
+        )
+
+        let first = Task { try await decoder.image(data: firstInput, for: request) }
+        defer { finishFirst.signal() }
+        let started = await XCTWaiter.fulfillment(of: [firstStarted], timeout: 5)
+        XCTAssertEqual(started, .completed)
+        guard started == .completed else { return }
+        let queued = Task {
+            nextSubmitted.fulfill()
+            defer { nextFinished.fulfill() }
+            return try await decoder.image(data: cancelledInput, for: request)
+        }
+        let submitted = await XCTWaiter.fulfillment(of: [nextSubmitted], timeout: 5)
+        XCTAssertEqual(submitted, .completed)
+        queued.cancel()
+        let cancelled = await XCTWaiter.fulfillment(of: [nextFinished], timeout: 2)
+        XCTAssertEqual(cancelled, .completed)
+        finishFirst.signal()
+
+        _ = try await first.value
+        do {
+            _ = try await queued.value
+            XCTFail("A cancelled cover decode returned an image")
+        } catch is CancellationError {}
+        do {
+            _ = try await decoder.image(data: invalidInput, for: request)
+            XCTFail("An invalid cover decode returned an image")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cannotDecodeContentData)
+        }
+        XCTAssertEqual(decodedInputs.withLock { $0 }, [firstInput, invalidInput])
+    }
+}
+
+private final class CoverThumbnailProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (CoverThumbnailProtocol, URL) -> Void
+    private static let handlers = OSAllocatedUnfairLock(initialState: [URL: Handler]())
+
+    static func makeSession(for urls: [URL], handler: @escaping Handler) -> URLSession {
+        handlers.withLock { handlers in
+            for url in urls { handlers[url] = handler }
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CoverThumbnailProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    static func removeHandlers(for urls: [URL]) {
+        handlers.withLock { handlers in
+            for url in urls { handlers.removeValue(forKey: url) }
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let handler = Self.handlers.withLock({ $0[url] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        handler(self, url)
+    }
+
+    override func stopLoading() {}
+
+    func respond(status: Int, data: Data) {
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }
 

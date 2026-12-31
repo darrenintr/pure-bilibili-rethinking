@@ -75,24 +75,25 @@ final class DownloadStore: ObservableObject {
         // `DownloadStore` is `@MainActor`-isolated, so `init()`
         // runs on the main actor the first time `.shared` is
         // touched — synchronously, with no async hop.
-        //
-        // The manifest is tiny (~200 bytes per record); even
-        // hundreds of records decode in <5 ms on cold cache,
-        // which is acceptable as launch work.
         self.records = hydrateFromDiskSync()
-        migrateLegacyLayouts()
+        auditAndMigrateDownloads()
     }
 
-    /// One-shot migration for downloads made before the merge
-    /// step worked: any record that still has the legacy
-    /// 4-file layout (`{video,audio}.{init,media}`) but no
-    /// merged `video.mp4` gets merged in place. Runs on
-    /// `ioQueue` — the byte-copy of a few hundred MB must not
-    /// sit on the main actor during launch. Idempotent: the
-    /// merge itself skips tracks whose output already exists.
-    private func migrateLegacyLayouts() {
+    /// Diagnose missing downloads and migrate the legacy four-file layout
+    /// alongside other disk work. Playback verifies the selected record on demand.
+    private func auditAndMigrateDownloads() {
         let snapshot = records
+        guard !snapshot.isEmpty else { return }
         ioQueue.async {
+            let missing = snapshot.filter { !self.hasCompleteLocalBytes(for: $0) }
+            if !missing.isEmpty {
+                let missingBvids = missing.map(\.bvid).joined(separator: ",")
+                bpLog("DownloadStore hydrate: \(missing.count) record(s) have no on-disk bytes (Caches purge?). bvids=\(missingBvids)")
+                diagLog(.download, "DownloadStore hydrate missing bytes", details: [
+                    "missingCount": missing.count,
+                    "bvids": missingBvids
+                ])
+            }
             for record in snapshot {
                 let directory = self.readyDirectory(for: record.bvid)
                 let fm = FileManager.default
@@ -160,32 +161,8 @@ final class DownloadStore: ObservableObject {
             // written on the next mutation.
             onDisk = []
         }
-        // We deliberately do NOT prune manifest entries whose
-        // on-disk bytes have been lost (Caches purge, sandbox
-        // rotate, etc.).  Silently dropping the record was the
-        // root cause of the "downloaded video can't open"
-        // user-visible regression: the user saw a download
-        // succeed, the next launch showed the record gone, and
-        // they could not tell whether to re-download or trust
-        // the existing files.  Instead, we keep the manifest
-        // entry and surface a `hasCompleteLocalBytes: false`
-        // state to the UI via `verifyLocalBytes(for:)`, so the
-        // player can fall back to the online path and the
-        // Downloads screen can offer "重新下载".  A single
-        // audit line per launch makes the discrepancy visible
-        // in the diagnostic report.
-        let missing = onDisk.filter { record in
-            !hasCompleteLocalBytes(for: record)
-        }
-        if !missing.isEmpty {
-            let missingBvids = missing.map { $0.bvid }
-            bpLog("DownloadStore hydrate: \(missing.count) record(s) have no on-disk bytes (Caches purge?). bvids=\(missingBvids)")
-            diagLog(.download, "DownloadStore hydrate missing bytes",
-                    details: [
-                        "missingCount": missing.count,
-                        "bvids": missingBvids.joined(separator: ",")
-                    ])
-        }
+        // Keep entries even if iOS purged their bytes so Downloads can
+        // offer recovery and the player can choose the online path.
         return onDisk
             .sorted { $0.downloadedAt > $1.downloadedAt }
     }

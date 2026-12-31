@@ -979,7 +979,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// Install a VOD generation while retaining the loopback listener and
     /// any warmed CDN probes.
     private func beginServing(playback: BiliPlayback, bvid: String?, cid: Int64?) throws -> UInt64 {
-        let (generation, streamsToCancel, jobsToCancel, keptListener) = try lock.withLock {
+        let (generation, streamsToCancel, jobsToCancel, filesToCancel, keptListener) = try lock.withLock {
             try Task.checkCancellation()
             currentPrepGeneration &+= 1
             if prepSession == nil { prepSession = Self.makePrepSession() }
@@ -1009,12 +1009,15 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             let jobs = Array(btrJobs.values)
             btrJobs.removeAll()
             btrTracks.removeAll()
-            return (currentPrepGeneration, streams, jobs, listener != nil)
+            let files = Array(fileConnections.values)
+            fileConnections.removeAll()
+            return (currentPrepGeneration, streams, jobs, files, listener != nil)
         }
         for stream in streamsToCancel {
             stream.cancel()
         }
         for job in jobsToCancel { job.cancel() }
+        for file in filesToCancel { file.cancel() }
         diagLog(.playback, "LocalHLSProxyServer playback state reset",
                 details: ["keptListener": keptListener, "generation": generation])
         return generation
@@ -1073,6 +1076,8 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         let streamCount = activeStreams.count
         diagLog(.proxy, "stop: cancelling streams",
                 details: ["count": streamCount])
+        let filesToCancel = Array(fileConnections.values)
+        fileConnections.removeAll()
         let jobsToCancel = Array(btrJobs.values)
         btrJobs.removeAll()
         btrTracks.removeAll()
@@ -1084,6 +1089,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         state = .idle
         lock.unlock()
         for job in jobsToCancel { job.cancel() }
+        for file in filesToCancel { file.cancel() }
         sessionToCancel?.invalidateAndCancel()
         for stream in streamsToCancel {
             stream.cancel()
@@ -1456,6 +1462,9 @@ final class LocalHLSProxyServer: @unchecked Sendable {
     /// from disk vs. the upstream CDN.
     private var localContext: LocalPlaybackContext?
     private var activeStreams: [UUID: StreamingProxyTask] = [:]
+    // A stalled reader may never drain its pending send. Cancel its socket
+    // when changing videos so the completion can close the file descriptor.
+    private var fileConnections: [ObjectIdentifier: NWConnection] = [:]
     private let btrDefaults: UserDefaults
     private var btrJobs: [UUID: Task<Void, Never>] = [:]
     private var btrTracks: [URL: BTRTrackState] = [:]
@@ -3636,7 +3645,7 @@ fileprivate func proxySegmentRange(
                     "n": idx,
                     "range": "\(frag.byteRange.lowerBound)"
                         + "-\(frag.byteRange.upperBound - 1)",
-                    "bytes": hit.data.count,
+                    "bytes": hit.range.count,
                     "fileSize": hit.totalSize
                 ])
         touchPrefetchEntry(key: key)
@@ -3645,16 +3654,7 @@ fileprivate func proxySegmentRange(
         // is its own self-contained resource per the
         // SIDX-driven playlist.  See the original
         // `StreamingProxyTask` instantiation below.
-        respondBytes(
-            connection: connection,
-            status: 200,
-            contentType: "video/mp4",
-            body: hit.data,
-            extraHeaders: ["Content-Length": "\(hit.data.count)"],
-            connID: connID,
-            label: "LOCAL segment[\(idx)] \(frag.byteRange.lowerBound)"
-                + "-\(frag.byteRange.upperBound - 1)"
-        )
+        respondFile(hit, to: connection, generation: capturedGen, connID: connID)
         return
     }
     if serveSegmentViaBTR(
@@ -3958,13 +3958,8 @@ fileprivate func proxySegmentRange(
         // requests; pulling this forward keeps the two
         // branches consistent.
         let clientRange = req.headers["range"]
-        // **PR-C (Phase 2)**: before doing a B站 Range
-        // request, try the on-disk prefetch cache.  A hit
-        // returns the bytes synchronously (FileHandle is
-        // sync) so we never block on the network.  The LRU
-        // touch fires after the response, on a background
-        // Task, so the segment delivery itself stays on
-        // the fast path.
+        // Only commit to the cached response after validating its range
+        // and reading the first block. Otherwise keep the upstream fallback.
         if let key = currentCacheKey(for: source),
            let kind = kindForUpstream(upstream, in: source),
            let absRange = absoluteByteRange(
@@ -3972,24 +3967,20 @@ fileprivate func proxySegmentRange(
            ),
            let hit = tryLocalSegment(
                 key: key, kind: kind,
-                absRange: absRange
+                absRange: absRange, clientRange: clientRange
            ) {
+            let range = "\(hit.range.lowerBound)-\(hit.range.upperBound - 1)"
             diagLog(.playback,
                     "LocalHLSProxyServer segment served from local cache",
                     details: [
                         "conn": connID,
                         "kind": kind == .video ? "video" : "audio",
-                        "range": "\(absRange.lowerBound)"
-                            + "-\(absRange.upperBound - 1)",
-                        "bytes": hit.data.count,
+                        "range": range,
+                        "bytes": hit.range.count,
                         "fileSize": hit.totalSize
                     ])
             touchPrefetchEntry(key: key)
-            respondLocalSegment(
-                connection: connection, mode: mode,
-                absRange: absRange, totalSize: hit.totalSize,
-                body: hit.data, connID: connID
-            )
+            respondFile(hit, to: connection, generation: capturedGen, connID: connID)
             return
         }
         var upstreamReq = URLRequest(url: upstream)
@@ -4351,75 +4342,164 @@ fileprivate func proxySegmentRange(
         } else {
             endInclusive = fileSize - 1
         }
-        let clampedStart = min(max(0, requestStart), fileSize - 1)
+        let clampedStart = max(0, requestStart)
         guard clampedStart <= endInclusive else {
             respondError(connection: connection, status: 416,
                          reason: "range not satisfiable", connID: connID)
             return
         }
-        let byteCount = endInclusive - clampedStart + 1
-
-        // Read the bytes synchronously.  The files are
-        // bounded (a typical VOD is 50-100 MB) and AVPlayer
-        // typically asks for a sub-range; for a full-file
-        // read we still serve it in one shot because the
-        // player is happy to receive the whole segment
-        // before issuing the next range.
-        let data: Data
+        let segment: FileSegment
         do {
-            let handle = try FileHandle(forReadingFrom: fileURL)
-            // PR-B B11: refactor `defer { try? handle.close() }`
-            // to log on close-failure.  The handle itself is
-            // already opened (this is a defer, not the open),
-            // so the failure mode is a kernel-level EBADF /
-            // EIO on close (very rare but observable when
-            // the file is concurrently replaced by a
-            // download write).  Logged so a "second-half of
-            // the byte range was 0 bytes" complaint can be
-            // disambiguated from a "second-half close failed"
-            // complaint (different remediation).
-            defer {
-                do {
-                    try handle.close()
-                } catch {
-                    diagLog(.network,
-                            "FileHandle.close failed",
-                            details: [
-                                "path": fileURL.path,
-                                "error": error.localizedDescription
-                            ])
-                }
-            }
-            try handle.seek(toOffset: UInt64(clampedStart))
-            data = handle.readData(ofLength: Int(byteCount))
+            segment = try FileSegment(url: fileURL, range: clampedStart..<(endInclusive + 1),
+                                      totalSize: fileSize, clientRange: req.headers["range"])
+        } catch FileSegment.RangeError.unsatisfiable {
+            respondError(connection: connection, status: 416, reason: "range not satisfiable",
+                         extraHeaders: ["Content-Range": "bytes */\(endInclusive - clampedStart + 1)"],
+                         connID: connID)
+            return
         } catch {
             respondError(connection: connection, status: 500,
-                         reason: "read failed: \(error.localizedDescription)",
-                         connID: connID)
+                         reason: "read failed: \(error.localizedDescription)", connID: connID)
             return
         }
 
-        let clientSentRange = req.headers["range"] != nil
-        let status = clientSentRange ? 206 : 200
-        var extra: [String: String] = ["Accept-Ranges": "bytes"]
-        if clientSentRange {
-            extra["Content-Range"] =
-                "bytes \(clampedStart)-\(endInclusive)/\(fileSize)"
+        respondFile(segment, to: connection, generation: capturedGen, connID: connID)
+    }
+
+    /// A pending local response holds at most one read-ahead block, even
+    /// when an open-ended request spans the entire movie.
+    private struct FileSegment: Sendable {
+        let handle: FileHandle
+        let range: Range<Int64>
+        let totalSize: Int64
+        let firstBlock: Data
+        let contentRange: String?
+
+        enum RangeError: Error { case unsatisfiable }
+
+        init(url: URL, range resource: Range<Int64>, totalSize: Int64, clientRange: String?) throws {
+            guard resource.lowerBound >= 0, !resource.isEmpty, resource.upperBound <= totalSize else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            // AVPlayer addresses the logical /media or /init resource from
+            // zero. A two-byte probe must not read the rest of the movie.
+            let range: Range<Int64>
+            if let clientRange {
+                let size = resource.upperBound - resource.lowerBound
+                let bytes = try Self.relativeRange(clientRange, size: size)
+                range = (resource.lowerBound + bytes.lowerBound)..<(resource.lowerBound + bytes.upperBound)
+                contentRange = "bytes \(bytes.lowerBound)-\(bytes.upperBound - 1)/\(size)"
+            } else {
+                range = resource
+                contentRange = nil
+            }
+            let file = try FileHandle(forReadingFrom: url)
+            do {
+                // Validate the opened descriptor too. Eviction or replacement
+                // may have raced the initial stat of the cache path.
+                guard try file.seekToEnd() == UInt64(totalSize) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try file.seek(toOffset: UInt64(range.lowerBound))
+                firstBlock = try Self.readBlock(file, remaining: range.count)
+            } catch {
+                try? file.close()
+                throw error
+            }
+            handle = file
+            self.range = range
+            self.totalSize = totalSize
         }
-        let mime: String
-        switch kind {
-        case .initRange, .mediaRange: mime = "video/mp4"
-        case .passthrough:            mime = "video/mp4"
+
+        private static func relativeRange(_ header: String, size: Int64) throws -> Range<Int64> {
+            let spec = header.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard spec.lowercased().hasPrefix("bytes=") else { throw RangeError.unsatisfiable }
+            let bounds = spec.dropFirst(6).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            guard bounds.count == 2 else { throw RangeError.unsatisfiable }
+            if bounds[0].isEmpty {
+                guard let suffix = Int64(bounds[1]), suffix > 0 else { throw RangeError.unsatisfiable }
+                return max(0, size - suffix)..<size
+            }
+            guard let start = Int64(bounds[0]), start >= 0, start < size else { throw RangeError.unsatisfiable }
+            if bounds[1].isEmpty { return start..<size }
+            guard let end = Int64(bounds[1]), end >= start else { throw RangeError.unsatisfiable }
+            return start..<(min(end, size - 1) + 1)
         }
-        respondBytes(
-            connection: connection,
-            status: status,
-            contentType: mime,
-            body: data,
-            extraHeaders: extra,
-            connID: connID,
-            label: "LOCAL SEGMENT"
-        )
+
+        static func readBlock(_ handle: FileHandle, remaining: Int) throws -> Data {
+            let length = min(remaining, 256 * 1024)
+            guard let data = try handle.read(upToCount: length), data.count == length else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return data
+        }
+    }
+
+    private func respondFile(
+        _ segment: FileSegment, to connection: NWConnection, generation: UInt64, connID: String
+    ) {
+        var extraHeaders = ["Accept-Ranges": "bytes"]
+        extraHeaders["Content-Range"] = segment.contentRange
+        let status = segment.contentRange == nil ? 200 : 206
+        let header = httpHeaderData(status: status, contentType: "video/mp4",
+                                    contentLength: Int64(segment.range.count), extraHeaders: extraHeaders)
+        if Self.wireDumpEnabled {
+            diagLog(.network, "LocalHLSProxyServer wire bytes", details: [
+                "conn": connID, "bytes": Self.dumpWireBytes(header, label: "LOCAL RESPONSE HEADER")
+            ])
+        }
+
+        let registered = lock.withLock {
+            guard generation == currentPrepGeneration else { return false }
+            fileConnections[ObjectIdentifier(connection)] = connection
+            return true
+        }
+        guard registered else {
+            try? segment.handle.close()
+            connection.cancel()
+            return
+        }
+        connection.batch {
+            connection.send(content: header, completion: .contentProcessed { error in
+                if error != nil { connection.cancel() }
+            })
+            sendFileBlock(segment.firstBlock, remaining: segment.range.count, from: segment.handle,
+                          to: connection, connID: connID)
+        }
+    }
+
+    /// Read the next block only when Network.framework has consumed the
+    /// previous one. The completion captures neither the block nor the slice.
+    private func sendFileBlock(
+        _ block: Data, remaining: Int, from handle: FileHandle, to connection: NWConnection, connID: String
+    ) {
+        let left = remaining - block.count
+        connection.send(content: block, completion: .contentProcessed { [weak self] error in
+            guard let self else {
+                try? handle.close()
+                connection.cancel()
+                return
+            }
+            let id = ObjectIdentifier(connection)
+            if error == nil, left > 0, self.lock.withLock({ self.fileConnections[id] != nil }) {
+                do {
+                    let next = try FileSegment.readBlock(handle, remaining: left)
+                    self.sendFileBlock(next, remaining: left, from: handle, to: connection, connID: connID)
+                    return
+                } catch {
+                    // A second header would corrupt the in-progress response.
+                    diagLog(.network, "Local segment read failed",
+                            details: ["conn": connID, "error": error.localizedDescription])
+                }
+            }
+            _ = self.lock.withLock { self.fileConnections.removeValue(forKey: id) }
+            connection.cancel()
+            do { try handle.close() }
+            catch {
+                diagLog(.network, "FileHandle.close failed",
+                        details: ["conn": connID, "error": error.localizedDescription])
+            }
+        })
     }
 
     // MARK: response helpers
@@ -4846,27 +4926,16 @@ fileprivate func proxySegmentRange(
 
     // MARK: - local prefetch cache (PR-C Phase 2)
 
-    /// **PR-C (Phase 2)**: try to read a segment from the
-    /// on-disk prefetch cache.  Returns the bytes plus the
-    /// total file size (needed for the `Content-Range`
-    /// header), or `nil` on a miss — caller falls through
-    /// to the B站 Range path.  Misses are silent (no log);
-    /// the caller logs the success path so the next
-    /// diagnostic dump will show `source: local` vs
-    /// `source: upstream`.
+    /// Validate the cached range before committing to a local response.
     private func tryLocalSegment(
         key: String, kind: PrefetchKind,
-        absRange requestedRange: Range<Int64>
-    ) -> (data: Data, totalSize: Int64)? {
+        absRange requestedRange: Range<Int64>, clientRange: String? = nil
+    ) -> FileSegment? {
         var absRange = requestedRange
         let dir = PlaybackPrefetchManager.shared.cacheDirectory
             .appendingPathComponent(key, isDirectory: true)
         let filename = (kind == .video) ? "video.m4s" : "audio.m4s"
         let fileURL = dir.appendingPathComponent(filename)
-        // `attributesOfItem` is the cheap way to learn the
-        // on-disk size without opening the file twice
-        // (and works even if the file is mid-write from
-        // a concurrent prefetch).
         guard let attrs = try? FileManager.default
                 .attributesOfItem(atPath: fileURL.path),
               let totalSize = (attrs[.size] as? Int64)
@@ -4926,52 +4995,7 @@ fileprivate func proxySegmentRange(
         } else {
             guard absRange.upperBound <= totalSize else { return nil }
         }
-        let clamped = absRange
-        guard let handle = try? FileHandle(forReadingFrom: fileURL)
-        else { return nil }
-        defer { try? handle.close() }
-        do {
-            try handle.seek(toOffset: UInt64(clamped.lowerBound))
-            // `FileHandle.read(upToCount:)` returns `Data?`
-            // — nil means EOF (which here is also a miss;
-            // the cache file is shorter than the caller
-            // expected, treat as a clean miss instead of
-            // serving a truncated payload).
-            guard let data = try handle.read(
-                upToCount: Int(clamped.count)
-            ), data.count == clamped.count else { return nil }
-            return (data: data, totalSize: totalSize)
-        } catch {
-            return nil
-        }
-    }
-
-    /// **PR-C (Phase 2)**: respond to a local-cache hit
-    /// with the same 206/Content-Range framing the B站 CDN
-    /// would have returned.  Mirrors what
-    /// `StreamingProxyTask` does on the upstream success
-    /// path so AVPlayer can't tell the difference.
-    private func respondLocalSegment(
-        connection: NWConnection,
-        mode: ProxyMode,
-        absRange: Range<Int64>,
-        totalSize: Int64,
-        body: Data,
-        connID: String
-    ) {
-        let endInclusive = absRange.upperBound - 1
-        let contentRange = "bytes \(absRange.lowerBound)"
-            + "-\(endInclusive)/\(totalSize)"
-        respondBytes(
-            connection: connection,
-            status: 206,
-            contentType: "video/mp4",
-            body: body,
-            extraHeaders: ["Content-Range": contentRange],
-            connID: connID,
-            label: "LOCAL \(mode.logName) \(absRange.lowerBound)"
-                + "-\(endInclusive)"
-        )
+        return try? FileSegment(url: fileURL, range: absRange, totalSize: totalSize, clientRange: clientRange)
     }
 
     private func currentCacheKey(for source: BiliDashSource) -> String? {
@@ -5028,9 +5052,8 @@ fileprivate func proxySegmentRange(
     ///     already in upstream coordinates.
     ///   - `.mediaRange` — from `from=` / `to=` query
     ///     params, upstream coordinates.
-    ///   - `.passthrough` — from the client `Range` header,
-    ///     also upstream coordinates (we never shift the
-    ///     client's Range for passthrough).
+    ///   - `.passthrough` — the whole upstream file. FileSegment
+    ///     applies the client Range after resolving the file size.
     /// Returns `nil` if the params are missing or
     /// malformed — caller falls through to the B站 Range
     /// path so the existing 400 error surface still
@@ -5047,8 +5070,9 @@ fileprivate func proxySegmentRange(
             return r.offset..<(r.offset + r.length)
         case .mediaRange:
             guard let startStr = params["from"],
-                  let start = Int64(startStr) else { return nil }
-            if let toStr = params["to"], let end = Int64(toStr) {
+                  let start = Int64(startStr), start >= 0 else { return nil }
+            if let toStr = params["to"] {
+                guard let end = Int64(toStr), end >= start, end < Int64.max else { return nil }
                 return start..<(end + 1)
             }
             // No `to` — read to EOF.  `Int64.max` is
@@ -5056,9 +5080,7 @@ fileprivate func proxySegmentRange(
             // `tryLocalSegment` above.
             return start..<Int64.max
         case .passthrough:
-            guard let rangeStr = clientRange,
-                  let r = parseByteRange(rangeStr) else { return nil }
-            return r.offset..<(r.offset + r.length)
+            return clientRange == nil ? nil : 0..<Int64.max
         }
     }
 
@@ -5297,7 +5319,7 @@ fileprivate func proxySegmentRange(
         guard bounds.count == 2,
               let start = Int64(bounds[0]),
               let end = Int64(bounds[1]),
-              end >= start else {
+              start >= 0, end >= start, end < Int64.max else {
             return nil
         }
         return BiliDashSource.ByteRange(

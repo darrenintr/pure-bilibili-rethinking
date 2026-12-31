@@ -124,7 +124,7 @@ final class CDNManager: ObservableObject {
     /// For akamai edges (the only case where per-IP
     /// matters) the system DNS already does PoP-aware
     /// routing.
-    func test(_ node: Node) async -> SpeedResult {
+    nonisolated func test(_ node: Node) async -> SpeedResult {
         let probe = await TLSHandshakeProbe.probe(host: node.host)
         guard probe.isReachable else {
             return SpeedResult(node: node, latencyMs: nil, statusCode: nil,
@@ -161,15 +161,36 @@ final class CDNManager: ObservableObject {
         return [:]
     }
 
-    func test(nodes: [Node]) async {
-        isTesting = true
-        results = await withTaskGroup(of: SpeedResult.self, returning: [SpeedResult].self) { group in
-            for node in nodes { group.addTask { await self.test(node) } }
+    // The remote list can contain hundreds of hosts. Keep a rolling
+    // window so a slow host only occupies one slot while faster ones finish.
+    nonisolated static func measure(
+        nodes: [Node], probe: @escaping @Sendable (Node) async -> SpeedResult
+    ) async -> [SpeedResult] {
+        await withTaskGroup(of: SpeedResult.self) { group in
+            var pending = nodes.makeIterator()
+            for _ in 0..<16 {
+                guard let node = pending.next() else { break }
+                group.addTask { await probe(node) }
+            }
             var output: [SpeedResult] = []
-            for await result in group { output.append(result) }
+            output.reserveCapacity(nodes.count)
+            for await result in group {
+                output.append(result)
+                if !group.isCancelled, let node = pending.next() {
+                    group.addTask { await probe(node) }
+                }
+            }
             return output.sorted { ($0.latencyMs ?? .max) < ($1.latencyMs ?? .max) }
         }
+    }
+
+    func test(nodes: [Node]) async {
+        guard !isTesting else { return }
+        isTesting = true
+        let measured = await Self.measure(nodes: nodes) { await self.test($0) }
         isTesting = false
+        guard !Task.isCancelled else { return }
+        results = measured
         // Once the run is done, write the akamTester.txt
         // file (one `IP HOST` per line) and, if the
         // "auto-pick lowest latency" toggle is on, flip
@@ -491,6 +512,7 @@ final class CDNManager: ObservableObject {
         }
 
         LaunchMetrics.shared.mark(.cdnProbeRequested)
+        defer { LaunchMetrics.shared.mark(.cdnProbeReady) }
         diagLog(.app, "cdn.probe.started", details: ["force": force])
 
         // `nodes()` is `async` but **not** `throws` — it
@@ -504,11 +526,12 @@ final class CDNManager: ObservableObject {
         let probedNodes = await nodes()
         guard !probedNodes.isEmpty else {
             diagLog(.app, "cdn.probe.noNodes", details: [:])
-            LaunchMetrics.shared.mark(.cdnProbeReady)
             return
         }
 
+        guard !isTesting, !Task.isCancelled else { return }
         await test(nodes: probedNodes)
+        guard !Task.isCancelled else { return }
         // `test(nodes:)` already updates `selectedHost`
         // when `autoPickEnabled` is on (and writes the
         // akamTester.txt cache file), so we only need to
@@ -518,7 +541,6 @@ final class CDNManager: ObservableObject {
             UserDefaults.standard.set(best, forKey: Self.cachedBestHostKey)
         }
 
-        LaunchMetrics.shared.mark(.cdnProbeReady)
         diagLog(.app, "cdn.probe.complete", details: [
             "nodes": probedNodes.count,
             "best": lowestBestForLog(),

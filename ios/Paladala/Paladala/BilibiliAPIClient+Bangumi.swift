@@ -84,30 +84,8 @@ extension BilibiliAPIClient {
         return Self.makeSeasonDetail(result)
     }
 
-    /// PGC playurl (DASH source for in-app player).  Hits
-    /// `/pgc/player/web/v2/playurl` with `fnval=4048` to
-    /// request DASH + HLS + MP4 + FLV.  The response shape
-    /// differs from the UGC `/x/player/wbi/playurl` envelope
-    /// in that the relevant DASH block lives at
-    /// `result.video_info.dash` (PGC) rather than
-    /// `result.dash` (UGC).  We fetch the raw response body
-    /// with `JSONSerialization`, extract the
-    /// `result.video_info` JSON object, and re-decode it as
-    /// the UGC-shaped `PlayURLPayload` so the existing
-    /// `bestPlayback(referer:)` projection does the
-    /// best-quality selection.  The synthesised init on
-    /// `PlayURLPayload` ignores the PGC-only `quality` /
-    /// `format` / `from` extras so the round-trip is
-    /// lossless for the four fields the player cares about
-    /// (durl / dash / hls / duration).
-    ///
-    /// Upstream failure modes worth knowing:
-    ///   * `-10403 抱歉您所在地区不可观看` — region gate;
-    ///     surfaces as `BilibiliAPIError.api` and the call
-    ///     site falls back to `InAppSafariView`.
-    ///   * `-404 啥都木有` — anonymous viewer; the user's
-    ///     `AccountSessionStore` cookie fixes this for any
-    ///     B站 cookie-bearing account.
+    /// PGC nests the normal playback payload under result.video_info.
+    /// Decode it in the same request that checks the episode's availability.
     func pgcPlayurl(
         epId: Int64,
         seasonId: Int64? = nil,
@@ -124,15 +102,6 @@ extension BilibiliAPIClient {
         if let seasonId {
             items.append(URLQueryItem(name: "season_id", value: "\(seasonId)"))
         }
-        // Fetch the raw envelope bytes so we can round-trip
-        // the `result.video_info` JSON object into the UGC
-        // decoder without forcing `PlayURLPayload.Dash` (and
-        // its sub-DTOs) to grow an `Encodable` contract they
-        // don't otherwise need.  We still call `get<T>` with
-        // the typed envelope first so the 412/429 retry and
-        // 401 session-expired mapping fire correctly; the
-        // second request below is only the path that gives
-        // us the raw body.
         let envelope: PgcPlayURLPayload = try await get(
             baseURL: baseURL,
             path: "/pgc/player/web/v2/playurl",
@@ -143,25 +112,9 @@ extension BilibiliAPIClient {
                 envelope.message ?? "PGC playurl code \(envelope.code)"
             )
         }
-        guard envelope.result?.videoInfo != nil else {
+        guard let playURL = envelope.result?.videoInfo else {
             throw BilibiliAPIError.missingData
         }
-        let rawData: Data = try await rawGet(
-            baseURL: baseURL,
-            path: "/pgc/player/web/v2/playurl",
-            queryItems: items
-        )
-        guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
-              let result = root["result"] as? [String: Any],
-              let videoInfoJSON = result["video_info"] else {
-            throw BilibiliAPIError.missingData
-        }
-        let playURLData = try JSONSerialization.data(
-            withJSONObject: videoInfoJSON,
-            options: []
-        )
-        let decoder = JSONDecoder()
-        let playURL = try decoder.decode(PlayURLPayload.self, from: playURLData)
         let referer: URL = {
             if let seasonId,
                let url = URL(
@@ -491,86 +444,18 @@ struct PgcSeasonEpisode: Decodable, Sendable {
     }
 }
 
-// MARK: - PGC playurl (DASH source for in-app player)
-//
-// Hits `/pgc/player/web/v2/playurl` with `fnval=4048` to
-// ask for DASH + HLS + MP4 + FLV; the response shape
-// differs from the UGC `/x/player/wbi/playurl` envelope:
-// the relevant DASH block lives at
-// `result.video_info.dash` rather than `result.dash`, and
-// the `result` field carries a `from` / `quality` /
-// `format` summary that we ignore for the playback path.
-//
-// We mirror the UGC `bestPlayback(referer:)` projection:
-// pick the highest-qn video + lowest-qn audio that
-// together survive, build a `BiliPlayback` that the
-// existing `AVPlayerController.loadPlayback(...)` path
-// can consume (no player-side changes needed — the DASH
-// half is fanned out into the same `LocalHLSProxyServer`
-// that UGC uses).
-//
-// The upstream returns -10403 (`抱歉您所在地区不可观看`)
-// for region-gated episodes regardless of cookie state.
-// When the user has configured a custom PGC playurl
-// endpoint (see `AppRouter.pgcCustomEndpoint`) the request
-// is rerouted there first so the user can self-host a
-// reverse proxy in front of the official B站 API.
-fileprivate struct PgcPlayURLPayload: Decodable, Sendable {
+// MARK: - PGC playback
+
+private struct PgcPlayURLPayload: Decodable, Sendable {
     let code: Int
     let message: String?
     let result: PgcPlayURLResult?
 }
 
-fileprivate struct PgcPlayURLResult: Decodable, Sendable {
-    let videoInfo: PgcVideoInfo?
-    let quality: Int?
-    let format: String?
-    let from: String?
-    let timelength: Double?
+private struct PgcPlayURLResult: Decodable, Sendable {
+    let videoInfo: PlayURLPayload?
 
     enum CodingKeys: String, CodingKey {
         case videoInfo = "video_info"
-        case quality
-        case format
-        case from
-        case timelength
     }
 }
-
-/// `Decodable` only — the playback path does not need
-/// to re-encode the upstream `video_info` block; the
-/// `pgcPlayurl` method does the round-trip via
-/// `JSONSerialization` on the raw response bytes, which
-/// keeps `PlayURLPayload.Dash` (and its sub-types
-/// `DashVideo` / `DashMedia` / `SegmentBase`) free of
-/// a parallel `Encodable` contract they would never
-/// otherwise need.
-fileprivate struct PgcVideoInfo: Decodable, Sendable {
-    let dash: PlayURLPayload.Dash?
-    let duration: Double?
-    let quality: Int?
-}
-
-/// PGC playurl (DASH source for in-app player).  Hits
-/// `/pgc/player/web/v2/playurl` with `fnval=4048` to ask
-/// for DASH + HLS + MP4 + FLV; the response shape differs
-/// from the UGC `/x/player/wbi/playurl` envelope in that
-/// the DASH block lives at `result.video_info.dash`
-/// (PGC) rather than `result.dash` (UGC).  The cleanest
-/// way to share the existing `bestPlayback(referer:)`
-/// projection is to re-encode the upstream `video_info`
-/// block as JSON and re-decode it as the UGC-shaped
-/// `PlayURLPayload` (the PGC `video_info` block is a
-/// superset of the UGC `data` fields; the synthesized
-/// init on `PlayURLPayload` ignores the PGC-only
-/// `quality` / `format` / `from` extras so the round-trip
-/// is lossless for the four fields the player cares
-/// about — durl / dash / hls / duration).
-///
-/// The upstream returns -10403 (`抱歉您所在地区不可观看`)
-/// for region-gated episodes regardless of cookie state.
-/// The 404 path for anonymous viewers returns -404.  Both
-/// surface as `BilibiliAPIError.api` / `.missingData`
-/// and the call site falls back to the
-/// `InAppSafariView` share-URL sheet that the build-243
-/// in-app season detail already ships.

@@ -501,9 +501,13 @@ private struct AVPlayerSurfaceRepresentable: UIViewControllerRepresentable {
         }
         context.coordinator.onDismiss = onDismiss
         context.coordinator.playerController = self.controller
-        
-        // Update the hosted SwiftUI view's state
-        context.coordinator.overlayHostingController?.rootView = FullscreenPlayerOverlay(
+
+        guard let host = context.coordinator.overlayHostingController else { return }
+        let current = host.rootView
+        // The hosted overlay already observes the player's changing playback state.
+        guard current.controller !== controller || current.video != video || current.repository !== repository
+            || current.subtitleTrack != subtitleTrack || current.danmakuItems != danmakuItems else { return }
+        host.rootView = FullscreenPlayerOverlay(
             video: video,
             repository: repository,
             subtitleTrack: subtitleTrack,
@@ -591,6 +595,7 @@ private struct FullscreenPlayerOverlay: View {
                 danmakuItems: danmakuItems,
                 mode: .fullscreen
             )
+            .equatable()
             .allowsHitTesting(false)
 
             // Invisible gesture layer
@@ -741,64 +746,56 @@ private struct FullscreenPlayerOverlay: View {
 
 // MARK: - Timed text overlay
 
-private struct PlayerTimedTextOverlay: View {
+enum PlayerDanmakuWindow {
+    static func visibleItems(in items: [BiliDanmakuItem], at time: Double) -> ArraySlice<BiliDanmakuItem> {
+        guard time.isFinite, time >= 0, !items.isEmpty else { return [] }
+
+        // Find the last entry at or before the playhead. The overlay can show
+        // up to three entries, so only those candidates need a recency check.
+        var low = 0
+        var high = items.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if items[mid].time <= time {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        let end = low
+        let oldestTime = max(0, time - 4.5)
+        let earliestIndex = max(0, end - 3)
+        while low > earliestIndex, items[low - 1].time >= oldestTime {
+            low -= 1
+        }
+        return low < end ? items[low..<end] : []
+    }
+}
+
+private struct PlayerTimedTextOverlay: View, Equatable {
     enum Mode: Equatable {
         case inline
         case fullscreen
     }
 
-    let currentTime: Double
-    let subtitleTrack: BiliLyricTrack?
-    let danmakuItems: [BiliDanmakuItem]
+    let activeSubtitle: String?
+    let activeDanmaku: ArraySlice<BiliDanmakuItem>
     let mode: Mode
 
-    private var activeSubtitle: String? {
+    init(currentTime: Double, subtitleTrack: BiliLyricTrack?, danmakuItems: [BiliDanmakuItem], mode: Mode) {
+        activeSubtitle = Self.activeSubtitle(in: subtitleTrack, at: currentTime)
+        activeDanmaku = PlayerDanmakuWindow.visibleItems(in: danmakuItems, at: currentTime)
+        self.mode = mode
+    }
+
+    private static func activeSubtitle(in subtitleTrack: BiliLyricTrack?, at currentTime: Double) -> String? {
         guard let track = subtitleTrack, !track.lines.isEmpty else { return nil }
         let index = track.index(at: currentTime)
         guard track.lines.indices.contains(index) else { return nil }
         let line = track.lines[index]
         guard line.startTime <= currentTime + 0.25 else { return nil }
         return line.text
-    }
-
-    private var activeDanmaku: [BiliDanmakuItem] {
-        guard !danmakuItems.isEmpty, currentTime.isFinite else { return [] }
-        let lower = max(0, currentTime - 4.5)
-        let lowerIndex = firstIndex(atLeast: lower)
-        let upperIndex = firstIndex(greaterThan: currentTime)
-        guard lowerIndex < upperIndex else { return [] }
-        return Array(danmakuItems[lowerIndex..<upperIndex].suffix(3))
-    }
-
-    /// Danmaku arrives sorted by timestamp from the XML parser. Binary
-    /// boundaries keep the 1 Hz overlay update O(log n) instead of filtering
-    /// the complete (often thousands-item) array on every tick.
-    private func firstIndex(atLeast value: Double) -> Int {
-        var low = 0
-        var high = danmakuItems.count
-        while low < high {
-            let mid = low + (high - low) / 2
-            if danmakuItems[mid].time < value {
-                low = mid + 1
-            } else {
-                high = mid
-            }
-        }
-        return low
-    }
-
-    private func firstIndex(greaterThan value: Double) -> Int {
-        var low = 0
-        var high = danmakuItems.count
-        while low < high {
-            let mid = low + (high - low) / 2
-            if danmakuItems[mid].time <= value {
-                low = mid + 1
-            } else {
-                high = mid
-            }
-        }
-        return low
     }
 
     var body: some View {
@@ -1207,13 +1204,16 @@ struct NativeInlinePlayerRepresentable: UIViewControllerRepresentable {
             vc.player = player
         }
         context.coordinator.playerController = controller
-        context.coordinator.overlayHost?.rootView = InlinePlayerOverlay(
+        context.coordinator.setUpPlayerOverlays(subtitleTrack: subtitleTrack, danmakuItems: danmakuItems)
+        guard let host = context.coordinator.overlayHost else { return }
+        let current = host.rootView
+        guard current.controller !== controller || current.subtitleTrack != subtitleTrack
+            || current.danmakuItems != danmakuItems else { return }
+        host.rootView = InlinePlayerOverlay(
             controller: controller,
             subtitleTrack: subtitleTrack,
             danmakuItems: danmakuItems
         )
-        // Set up the gesture + badge once the view is loaded.
-        context.coordinator.setUpPlayerOverlays()
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1238,7 +1238,7 @@ struct NativeInlinePlayerRepresentable: UIViewControllerRepresentable {
         /// `UIHostingController`) is `@MainActor`-isolated
         /// under Swift 6.
         @MainActor
-        func setUpPlayerOverlays() {
+        func setUpPlayerOverlays(subtitleTrack: BiliLyricTrack?, danmakuItems: [BiliDanmakuItem]) {
             guard !didSetUpOverlays, let vc = avPlayerViewController else { return }
             didSetUpOverlays = true
 
@@ -1257,8 +1257,8 @@ struct NativeInlinePlayerRepresentable: UIViewControllerRepresentable {
             guard let overlayView = vc.contentOverlayView else { return }
             let overlay = InlinePlayerOverlay(
                 controller: playerController,
-                subtitleTrack: nil,
-                danmakuItems: []
+                subtitleTrack: subtitleTrack,
+                danmakuItems: danmakuItems
             )
             let hostingController = UIHostingController(rootView: overlay)
             hostingController.view.backgroundColor = .clear
@@ -1364,6 +1364,7 @@ fileprivate struct InlinePlayerOverlay: View {
                 danmakuItems: danmakuItems,
                 mode: .inline
             )
+            .equatable()
             .allowsHitTesting(false)
 
             InlineSpeedBadge(controller: controller)

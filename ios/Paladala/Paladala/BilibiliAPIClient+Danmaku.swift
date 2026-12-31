@@ -12,6 +12,7 @@ extension BilibiliAPIClient {
         var items: [BiliDanmakuItem] = []
 
         for segmentIndex in 1...segmentCount {
+            try Task.checkCancellation()
             var queryItems = [
                 URLQueryItem(name: "type", value: "1"),
                 URLQueryItem(name: "oid", value: "\(cid)"),
@@ -29,8 +30,12 @@ extension BilibiliAPIClient {
                     queryItems: queryItems,
                     signWithWBI: true
                 )
+                try Task.checkCancellation()
                 items.append(contentsOf: try BiliDanmakuProtobufDecoder.parse(data))
+            } catch let error as CancellationError {
+                throw error
             } catch {
+                try Task.checkCancellation()
                 // Preserve the already-loaded prefix if a later segment is
                 // unavailable (for example, a transient rate limit). The
                 // first segment is required because it contains the start
@@ -40,7 +45,9 @@ extension BilibiliAPIClient {
                 break
             }
         }
-        return items.sorted { $0.time < $1.time }
+        try Task.checkCancellation()
+        items.sort { $0.time < $1.time }
+        return items
     }
 }
 
@@ -49,33 +56,35 @@ extension BilibiliAPIClient {
 /// Minimal wire-format reader for `DmSegMobileReply` and its
 /// `DanmakuElem` children. Keeping this local avoids adding a large
 /// generated protobuf runtime for the handful of fields the overlay uses.
-private enum BiliDanmakuProtobufDecoder {
+enum BiliDanmakuProtobufDecoder {
     private enum DecodeError: Error {
         case malformed
     }
 
     static func parse(_ data: Data) throws -> [BiliDanmakuItem] {
-        var reader = Reader(bytes: Array(data))
-        var items: [BiliDanmakuItem] = []
-        while !reader.isAtEnd {
-            let key = try reader.readVarint()
-            let field = Int(key >> 3)
-            let wireType = Int(key & 0x7)
-            guard field > 0 else { throw DecodeError.malformed }
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var reader = Reader(bytes: bytes)
+            var items: [BiliDanmakuItem] = []
+            while !reader.isAtEnd {
+                let key = try reader.readVarint()
+                let field = Int(key >> 3)
+                let wireType = Int(key & 0x7)
+                guard field > 0 else { throw DecodeError.malformed }
 
-            if field == 1, wireType == 2 {
-                let bytes = try reader.readLengthDelimited()
-                if let item = try parseElement(bytes, ordinal: items.count) {
-                    items.append(item)
+                if field == 1, wireType == 2 {
+                    let element = try reader.readLengthDelimited()
+                    if let item = try parseElement(element, ordinal: items.count) {
+                        items.append(item)
+                    }
+                } else {
+                    try reader.skip(wireType: wireType)
                 }
-            } else {
-                try reader.skip(wireType: wireType)
             }
+            return items
         }
-        return items.sorted { $0.time < $1.time }
     }
 
-    private static func parseElement(_ bytes: [UInt8], ordinal: Int) throws -> BiliDanmakuItem? {
+    private static func parseElement(_ bytes: UnsafeRawBufferPointer, ordinal: Int) throws -> BiliDanmakuItem? {
         var reader = Reader(bytes: bytes)
         var id: UInt64 = 0
         var progress: UInt64 = 0
@@ -98,7 +107,9 @@ private enum BiliDanmakuProtobufDecoder {
             case (5, 0): color = try reader.readVarint()
             case (7, 2):
                 let content = try reader.readLengthDelimited()
-                if let decoded = String(bytes: content, encoding: .utf8) {
+                // Match Foundation's UTF-8 decoding of a leading byte-order mark.
+                let hasBOM = content.count >= 3 && content[0] == 0xef && content[1] == 0xbb && content[2] == 0xbf
+                if let decoded = String(validating: content.dropFirst(hasBOM ? 3 : 0), as: UTF8.self) {
                     text = decoded
                 }
             default:
@@ -121,7 +132,7 @@ private enum BiliDanmakuProtobufDecoder {
     }
 
     private struct Reader {
-        let bytes: [UInt8]
+        let bytes: UnsafeRawBufferPointer
         var offset = 0
 
         var isAtEnd: Bool { offset == bytes.count }
@@ -140,13 +151,13 @@ private enum BiliDanmakuProtobufDecoder {
             throw DecodeError.malformed
         }
 
-        mutating func readLengthDelimited() throws -> [UInt8] {
+        mutating func readLengthDelimited() throws -> UnsafeRawBufferPointer {
             let length = try readVarint()
             guard length <= UInt64(bytes.count - offset) else {
                 throw DecodeError.malformed
             }
             let end = offset + Int(length)
-            let result = Array(bytes[offset..<end])
+            let result = UnsafeRawBufferPointer(rebasing: bytes[offset..<end])
             offset = end
             return result
         }
@@ -158,11 +169,7 @@ private enum BiliDanmakuProtobufDecoder {
             case 1:
                 try skipBytes(8)
             case 2:
-                let length = try readVarint()
-                guard length <= UInt64(bytes.count - offset) else {
-                    throw DecodeError.malformed
-                }
-                offset += Int(length)
+                _ = try readLengthDelimited()
             case 5:
                 try skipBytes(4)
             default:

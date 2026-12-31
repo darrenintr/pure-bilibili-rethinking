@@ -88,6 +88,27 @@ final class FeedCacheWarmerTests: XCTestCase {
     }
 
     @MainActor
+    func testFinishedPreloadSeedsInitialModelAndSurvivesFailedRefresh() async {
+        let cards = [BiliVideo.testStub(bvid: "early")]
+        await sut.write(cards: cards, key: "home").value
+        let preload = sut.startReading(key: "home")
+        let launch = HomeFeedLaunch(preload: preload)
+        _ = await preload.task.value
+        let model = launch.model
+        XCTAssertEqual(model.videos, cards)
+        XCTAssertFalse(model.didBootstrap)
+
+        // No second file read, even if the file is replaced while the app starts.
+        await sut.write(cards: [BiliVideo.testStub(bvid: "later")], key: "home").value
+        let repository = makeRepository(protocolClass: FailingHomeFeedProtocol.self)
+        await launch.bootstrap(repository: repository, accountMid: 0)
+        XCTAssertTrue(model === launch.model)
+        XCTAssertEqual(model.videos, cards)
+        XCTAssertTrue(model.didBootstrap)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    @MainActor
     func testHomeNetworkFinishesWhileSnapshotReadIsPending() async {
         let model = HomeViewModel()
         let repository = makeRepository(protocolClass: FailingHomeFeedProtocol.self)
@@ -182,6 +203,37 @@ private class PendingHomeFeedProtocol: URLProtocol, @unchecked Sendable {
 private final class FailingHomeFeedProtocol: PendingHomeFeedProtocol, @unchecked Sendable {
     override func startLoading() {
         client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+    }
+}
+
+final class PlayerDanmakuWindowTests: XCTestCase {
+    func testKeepsTheThreeNewestEntriesAndIncludesBothWindowBoundaries() {
+        let items = makeItems(at: [0, 0.5, 1, 1, 1, 1, 4, 7, 10])
+
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: items, at: 0).map(\.id), [0])
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: items, at: 1).map(\.id), [3, 4, 5])
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: items, at: 7).map(\.id), [6, 7])
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: items, at: 11.5).map(\.id), [7, 8])
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: items, at: 11.501).map(\.id), [8])
+    }
+
+    func testSeeksAndChangingTheCommentListUseTheCurrentInputs() {
+        let items = makeItems(at: [0, 5, 10])
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: items, at: 10).map(\.id), [2])
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: items, at: 5).map(\.id), [1])
+        XCTAssertTrue(PlayerDanmakuWindow.visibleItems(in: [], at: 5).isEmpty)
+        XCTAssertEqual(PlayerDanmakuWindow.visibleItems(in: makeItems(at: [4]), at: 5).map(\.time), [4])
+        XCTAssertTrue(PlayerDanmakuWindow.visibleItems(in: items, at: 15).isEmpty)
+
+        for time in [-1, Double.nan, .infinity] {
+            XCTAssertTrue(PlayerDanmakuWindow.visibleItems(in: items, at: time).isEmpty)
+        }
+    }
+
+    private func makeItems(at times: [Double]) -> [BiliDanmakuItem] {
+        times.enumerated().map { index, time in
+            BiliDanmakuItem(id: index, time: time, mode: 1, fontSize: 25, color: 0xffffff, text: "Item \(index)")
+        }
     }
 }
 

@@ -142,23 +142,18 @@ final class LoadStateTests: XCTestCase {
     }
 
     func test_loadMore_noOp_whenLoading() async {
-        // Two parallel calls — one load() and one loadMore() —
-        // should not both fire their work closures.  loadMore's
-        // `!isLoading` guard mirrors `HistoryListViewModel`'s
-        // `guard !isLoading, !isLoadingMore, hasMore, ...`.
+        // Keep the first load in progress. Two independent async lets
+        // could run sequentially or start the pagination request first.
         let state = LoadState<[Int]>(value: [1])
-        var loadMoreInvocations = 0
-        async let first: Void = state.load({ [2] }, errorText: "e")
-        async let second: Void = state.loadMore(
-            {
-                loadMoreInvocations += 1
+        await state.load({
+            XCTAssertTrue(state.isLoading)
+            await state.loadMore({
+                XCTFail("Pagination must not start during a refresh")
                 return [3]
-            },
-            append: { existing, next in existing + next },
-            errorText: "e"
-        )
-        _ = await (first, second)
-        XCTAssertEqual(loadMoreInvocations, 0)
+            }, append: +, errorText: "e")
+            return [2]
+        }, errorText: "e")
+        XCTAssertEqual(state.value, [2])
     }
 
     func test_reset_clearsEverything() async {
@@ -242,6 +237,48 @@ final class DownloadLifecycleTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("video.media")), Data([0, 1, 2, 3]))
         XCTAssertFalse(fm.fileExists(atPath: first.path))
         XCTAssertFalse(fm.fileExists(atPath: second.path))
+    }
+
+    func testAbandonedStagingSnapshotKeepsFilesAndLaterAttempts() throws {
+        let files = FileManager.default
+        let directory = temporaryStoreRoot()
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: directory) }
+
+        let legacy = directory.appendingPathComponent("BV1234567890", isDirectory: true)
+        let attempt = directory.appendingPathComponent("BV1234567890-\(UUID())", isDirectory: true)
+        let unrelated = directory.appendingPathComponent("unrelated", isDirectory: true)
+        let ordinaryFile = directory.appendingPathComponent("BV1234567890-\(UUID())")
+        for entry in [legacy, attempt, unrelated] {
+            try files.createDirectory(at: entry, withIntermediateDirectories: false)
+        }
+        try Data().write(to: ordinaryFile)
+
+        let abandoned = DownloadManager.abandonedStagingDirectories(in: directory)
+        let laterAttempt = directory.appendingPathComponent("BV1234567890-\(UUID())", isDirectory: true)
+        try files.createDirectory(at: laterAttempt, withIntermediateDirectories: false)
+        XCTAssertEqual(Set(abandoned.map(\.lastPathComponent)), Set([legacy, attempt].map(\.lastPathComponent)))
+        for entry in abandoned { try files.removeItem(at: entry) }
+        XCTAssertTrue(files.fileExists(atPath: laterAttempt.path))
+        XCTAssertTrue(files.fileExists(atPath: unrelated.path))
+        XCTAssertTrue(files.fileExists(atPath: ordinaryFile.path))
+    }
+
+    func testStoreHydratesPurgedDownloadRecordBeforeCheckingBytes() throws {
+        let files = FileManager.default
+        let root = temporaryStoreRoot()
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+
+        let purged = makeRecord(bvid: "purged")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([purged]).write(to: root.appendingPathComponent("manifest.json"))
+
+        let store = DownloadStore(rootURL: root)
+        XCTAssertEqual(store.record(for: purged.bvid), purged)
+        XCTAssertFalse(store.verifyLocalBytes(for: purged))
+        XCTAssertNil(store.localPlayback(for: purged))
     }
 
     func testStoreReportsPromotionFailureWithoutPublishingARecord() async {

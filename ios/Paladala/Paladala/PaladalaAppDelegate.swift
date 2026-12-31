@@ -27,18 +27,8 @@ final class PaladalaAppDelegate: NSObject, UIApplicationDelegate, MXMetricManage
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         LaunchMetrics.shared.mark(.appDelegateStart)
-        // Force `DownloadStore.shared` to initialise here so
-        // its `records` array is hydrated before SwiftUI body
-        // renders.  Hydration runs synchronously inside
-        // `init()` (the manifest is ~200 bytes per record,
-        // well under 5 ms for hundreds of entries).  Without
-        // this touch, the `VideoDetailViewModel.load()`
-        // local-first branch could race a still-empty
-        // `records` when the user tapped a Home-feed video
-        // before the old async hydration completed — the
-        // symptom was "offline launch, AVPlayer never starts,
-        // cascade of -999 cancelled errors" in the
-        // diagnostic log.
+        // Load the manifest before SwiftUI renders so a video can play
+        // offline immediately when opened from Home.
         _ = DownloadStore.shared
         // Subscribe to MetricKit payloads (cold-start histograms,
         // hang rates, etc.).  The system delivers aggregated
@@ -46,13 +36,7 @@ final class PaladalaAppDelegate: NSObject, UIApplicationDelegate, MXMetricManage
         // foreground, so this captures real-user launch times
         // without us having to ship our own analytics for that.
         MXMetricManager.shared.add(self)
-        // Bootstrap the download manager at launch so the
-        // system has time to resume any in-flight tasks
-        // from a prior run before we attach the delegate.
-        // `bootstrap()` is idempotent.
-        Task { @MainActor in
-            DownloadManager.shared.bootstrap()
-        }
+        DownloadManager.scheduleAbandonedStagingCleanup()
         // The follow-notification BG-task handler must be
         // registered *before* the app finishes launching, per
         // Apple's docs — `BGTaskScheduler.shared.register(...)`
