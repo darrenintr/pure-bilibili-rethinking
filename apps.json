@@ -1,9 +1,9 @@
 {
   "_meta": {
-    "generatedAt": "2026-12-31T11:40:51Z",
-    "githubRunId": "52957516624",
-    "githubRunNumber": "746",
-    "githubSha": "ebe3c42f157298384f1999a78525aebbb287a4ff",
+    "generatedAt": "2026-12-31T14:48:13Z",
+    "githubRunId": "52984019300",
+    "githubRunNumber": "749",
+    "githubSha": "79883bba380e390de08d09e22bbab2f35c4ed969",
     "sourceScript": "scripts/generate_apps_json.py"
   },
   "apps": [
@@ -23,6 +23,14 @@
       "subtitle": "純淨嘅第三方嗶哩嗶哩 iOS 客戶端",
       "tintColor": "#FB7299",
       "versions": [
+        {
+          "buildVersion": "355",
+          "date": "2026-12-31T14:48:13Z",
+          "downloadURL": "https://github.com/darrenintr/pure-bilibili-rethinking/releases/download/v0.5.55.355/Paladala-unsigned-v0.5.55.355.ipa",
+          "localizedDescription": "resolve dynamic video owner ID as non-optional Int64",
+          "size": 9479000,
+          "version": "0.5.55"
+        },
         {
           "buildVersion": "354",
           "date": "2026-12-31T11:40:51Z",
@@ -445,6 +453,15 @@
   "description": "Paladala 嘅官方 AltStore / SideStore 源。每次 push 到 working 分支都會自動出新版本,呢個 apps.json 都會同步更新。",
   "name": "Paladala",
   "news": [
+    {
+      "appID": "com.dt.paladala",
+      "caption": "Build 355 (79883bb)",
+      "date": "2026-12-31T14:48:13Z",
+      "identifier": "v0.5.55.355",
+      "tintColor": "#FB7299",
+      "title": "Paladala v0.5.55.355",
+      "url": "https://github.com/darrenintr/pure-bilibili-rethinking/releases/tag/v0.5.55.355"
+    },
     {
       "appID": "com.dt.paladala",
       "caption": "Build 354 (ebe3c42)",
