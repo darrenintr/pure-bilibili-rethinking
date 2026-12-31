@@ -184,19 +184,28 @@ final class PlayerController: ObservableObject {
     /// paused placeholder, and mirroring that state used to suppress
     /// the initial play when the real item was installed.
     private var wantsToPlay = true
-    /// Last speed picked in the player speed menu; used to
-    /// restore the correct rate after a buffer-underrun
-    /// auto-resume (plain `play()` would snap back to 1x).
-    private var playbackRate: Float = 1.0
+    /// A temporary fallback must not overwrite the speed for replay.
+    @Published private(set) var requestedRate: Float = 1.0
+    @Published private(set) var fastForwardUnavailable = false
 
-    /// Resume playback at the viewer-selected speed.  Plain
-    /// `player.play()` is equivalent to `rate = defaultRate`
-    /// (1x), so every stall recovery, seek refresh and item
-    /// rebind silently snapped playback back to 1x and the
-    /// speed menu appeared broken.  Setting `.rate` directly
-    /// both starts playback and honors the chosen speed.
+    var playbackRate: Float {
+        fastForwardUnavailable ? min(requestedRate, 2) : requestedRate
+    }
+
+    /// All starts and resumes must check the current item, including after
+    /// a seek or a transition from direct DASH to the proxy.
     private func resumeAtSelectedRate() {
-        player.rate = playbackRate
+        guard let item = player.currentItem else { return }
+        if requestedRate > 2 {
+            // An unsupported rate can read back as 5 while HLS stops at the
+            // next fragment. The capability is only valid once ready.
+            guard item.status == .readyToPlay else { return }
+            // Switching between I-frames and regular A/V flushes the buffer
+            // in both directions. Keep automatic resume on for this item.
+            player.automaticallyWaitsToMinimizeStalling = true
+            if !item.canPlayFastForward, !fastForwardUnavailable { fastForwardUnavailable = true }
+        }
+        if player.rate != playbackRate { player.rate = playbackRate }
     }
 
     // MARK: seek state machine (PR-A Group 1)
@@ -1000,6 +1009,8 @@ final class PlayerController: ObservableObject {
     /// dead item.
     private func replaceCurrentItemForPlayback(_ item: AVPlayerItem) {
         detachCurrentItemObservers()
+        if fastForwardUnavailable { fastForwardUnavailable = false }
+        player.automaticallyWaitsToMinimizeStalling = Self.automaticallyWaitsToMinimizeStalling
         // **B1**: belt-and-braces — every item that reaches
         // `player.replaceCurrentItem(with:)` should leave this
         // helper with the tuned forward-buffer value applied.
@@ -1279,7 +1290,7 @@ final class PlayerController: ObservableObject {
                             // `play()` would reset the rate to
                             // `defaultRate` (1x); restore the speed
                             // the viewer actually selected instead.
-                            self.player.rate = self.playbackRate
+                            self.resumeAtSelectedRate()
                         }
                         // **PR-X**: clear any stale
                         // `.prolongedStall` (or other) error
@@ -1365,10 +1376,14 @@ final class PlayerController: ObservableObject {
                         ])
                     }
                     diagLog(.playback, "AVPlayerItem status changed", details: details)
-                    if currentStatus == .readyToPlay, let target = self.pendingUserSeek,
-                       self.playbackState == .ready {
-                        self.pendingUserSeek = nil
-                        self.performSeek(target, fromRestore: true)
+                    if currentStatus == .readyToPlay, self.playbackState == .ready {
+                        if !item.canPlayFastForward { self.fastForwardUnavailable = true }
+                        if let target = self.pendingUserSeek {
+                            self.pendingUserSeek = nil
+                            self.performSeek(target, fromRestore: true)
+                        } else if self.requestedRate > 2, self.wantsToPlay, !self.isSeeking {
+                            self.resumeAtSelectedRate()
+                        }
                     }
                     if currentStatus == .failed {
                         let detail = err.map { String(describing: $0) }
@@ -1417,7 +1432,7 @@ final class PlayerController: ObservableObject {
     /// the old placeholder's notifications from poisoning
     /// the new state (item #10).
     private func installNotificationObservers(on item: AVPlayerItem) {
-        if directSession != nil {
+        if needsDASHPreparation {
             // AVKit can pause or change speed without calling this controller.
             // A decoder/network failure that stops playback isn't a user pause.
             let reasonKey = AVPlayer.rateDidChangeReasonKey
@@ -1431,7 +1446,10 @@ final class PlayerController: ObservableObject {
                           item.status == .readyToPlay, self.playbackState == .ready else { return }
                     let rate = self.player.rate
                     self.wantsToPlay = rate > 0
-                    if rate > 0 { self.playbackRate = rate }
+                    if rate > 0, rate != self.playbackRate {
+                        self.requestedRate = rate
+                        if rate > 2 { self.resumeAtSelectedRate() }
+                    }
                 }
             }
         }
@@ -1442,15 +1460,30 @@ final class PlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self, let item else { return }
                 guard self.player.currentItem === item else { return }
-                guard self.playbackState == .ready, item.status == .readyToPlay,
-                      Self.hasReachedEnd(currentTime: self.player.currentTime().seconds,
-                                         duration: item.duration.seconds) else {
-                    diagLog(.playback, "Ignored end event without a playable timeline")
+                guard self.playbackState == .ready, item.status == .readyToPlay else { return }
+                let position = self.player.currentTime().seconds
+                let totalSeconds = item.duration.seconds
+                guard Self.hasReachedEnd(currentTime: position, duration: totalSeconds) else {
+                    // The end notification can precede rate dropping to zero.
+                    // Respect user intent and refill the regular rendition in place.
+                    guard self.playbackRate > 2, self.wantsToPlay, !self.isSeeking,
+                          self.pendingUserSeek == nil,
+                          position.isFinite, position >= 0, totalSeconds.isFinite,
+                          totalSeconds > position else { return }
+                    diagLog(.playback, "Premature fast-forward end", details: [
+                        "position": position, "duration": totalSeconds, "rate": self.playbackRate
+                    ])
+                    self.fastForwardUnavailable = true
+                    self.performSeek(position, fromRestore: true)
                     return
+                }
+                // Trick play may run out of keyframes before the last video
+                // frame. Only release the temporary cap after the tail plays.
+                if self.fastForwardUnavailable, item.canPlayFastForward {
+                    self.fastForwardUnavailable = false
                 }
                 self.isPlaying = false
                 self.isBuffering = false
-                let totalSeconds = item.duration.seconds
                 self.publishPosition(totalSeconds, exact: true)
                 self.updateNowPlaying()
                 Analytics.log("video_complete", [
@@ -1642,17 +1675,13 @@ final class PlayerController: ObservableObject {
     /// Change the playback rate (e.g., 2.0 for 2x speed).
     func setRate(_ rate: Float) {
         guard rate.isFinite && rate > 0 else { return }
-        playbackRate = rate
+        requestedRate = rate
         wantsToPlay = true
-        if player.currentItem != nil { player.rate = rate }
-        // Instrumentation for the rate-propagation investigation:
-        // logs what the UI asked for and what AVPlayer actually
-        // reports back — if the readback diverges, AVKit/HLS is
-        // clamping the rate (e.g. no I-frame playlist for >2x).
-        let readback = player.rate
-        diagLog(.playback, "setRate applied", details: [
+        resumeAtSelectedRate()
+        diagLog(.playback, "setRate", details: [
             "requested": rate,
-            "playerRateReadback": readback,
+            "selected": playbackRate,
+            "playerRateReadback": player.rate,
             "hasItem": player.currentItem != nil,
             "timeControlStatus": player.timeControlStatus.rawValue,
             "canPlayFastForward": player.currentItem?.canPlayFastForward ?? false,
@@ -2171,8 +2200,8 @@ final class PlayerController: ObservableObject {
         // choice.  No feedback loop: our own resumes set
         // `rate = playbackRate`, so the values already match.
         let r = player.rate
-        if r > 0, r != playbackRate {
-            playbackRate = r
+        if playerItem.status == .readyToPlay, r > 0, r != playbackRate, !isSeeking {
+            requestedRate = r
             needsNowPlayingUpdate = true
         }
         let playing = (player.timeControlStatus == .playing)

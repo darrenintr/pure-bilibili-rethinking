@@ -27,14 +27,16 @@ final class DASHRoutingTests: XCTestCase {
     private func withPlayback(
         _ server: RangeFixtureServer,
         proxy: LocalHLSProxyServer,
+        mode: PlayerController.DASHMode = .automatic,
+        audioURL: URL? = nil,
         verify: (PlayerController, AVPlayerViewController) async throws -> Void
     ) async throws {
         defer { proxy.stop(); server.stop() }
         try await waitFor { server.port != nil }
         let port = try XCTUnwrap(server.port)
         let url = URL(string: "http://127.0.0.1:\(port)/\(UUID())/video.m4s?signature=a%2Fb")!
-        let source = RangeFixtureServer.playback(url: url)
-        let controller = PlayerController(playback: source, proxyServer: proxy)
+        let source = RangeFixtureServer.playback(url: url, audioURL: audioURL)
+        let controller = PlayerController(playback: source, proxyServer: proxy, dashMode: mode)
         controller.player.isMuted = true
         defer { controller.tearDown() }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -50,6 +52,121 @@ final class DASHRoutingTests: XCTestCase {
             previousWindow?.makeKey()
         }
         try await verify(controller, surface)
+    }
+
+    func testFiveTimesAndBackKeepsPlayingOnBothDASHRoutes() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "playback-audio", withExtension: "m4s"))
+        let audio = try RangeFixtureServer(data: Data(contentsOf: fixture))
+        defer { audio.stop() }
+        try await waitFor { audio.port != nil }
+        let port = try XCTUnwrap(audio.port)
+        for mode in [PlayerController.DASHMode.automatic, .proxyOnly] {
+            let url = URL(string: "http://127.0.0.1:\(port)/\(UUID())/audio.m4s")!
+            let upstream = try RangeFixtureServer(data: videoData())
+            let proxy = try RangeFixtureServer.automaticProxy()
+            try await withPlayback(upstream, proxy: proxy, mode: mode, audioURL: url) { controller, surface in
+                let player = controller.player
+                try await waitFor { surface.isReadyForDisplay && player.currentTime().seconds > 0.05 }
+                let item = try XCTUnwrap(player.currentItem)
+                XCTAssertEqual(controller.usesProxy, mode == .proxyOnly)
+                XCTAssertTrue(item.canPlayFastForward)
+                controller.setRate(5)
+                // A 5x readback alone can mask a false end at the first fragment boundary.
+                try await waitFor { player.currentTime().seconds > 1.3 }
+                XCTAssertEqual(player.rate, 5)
+                controller.setRate(1)
+                let position = player.currentTime().seconds
+                try await waitFor { player.currentTime().seconds > position + 0.3 }
+                XCTAssertEqual(player.rate, 1)
+                XCTAssertTrue(player.currentItem === item)
+                XCTAssertFalse(item.errorLog()?.events.contains { $0.errorStatusCode == -12318 } ?? false)
+                XCTAssertNil(controller.playerError)
+            }
+        }
+    }
+
+    func testSavedFastRateWaitsForReadinessAndRespectsPause() async throws {
+        let upstream = try RangeFixtureServer(data: videoData())
+        try await withPlayback(upstream, proxy: RangeFixtureServer.automaticProxy()) { controller, _ in
+            controller.setRate(5)
+            controller.pause()
+            let player = controller.player
+            try await waitFor { player.currentItem?.status == .readyToPlay }
+            XCTAssertEqual(player.rate, 0)
+            controller.play()
+            try await waitFor { player.currentTime().seconds > 1.2 }
+            XCTAssertEqual(player.rate, 5)
+            try await waitFor {
+                player.currentTime().seconds >= 3.9 && player.timeControlStatus == .paused &&
+                    !controller.fastForwardUnavailable
+            }
+            // The last keyframe can precede the end. Allow one refill for
+            // the tail and verify that replay still uses the chosen speed.
+            XCTAssertLessThanOrEqual(controller.seekGeneration, 1)
+            controller.play()
+            try await waitFor { player.currentTime().seconds < 2 && player.rate == 5 }
+            XCTAssertNil(controller.playerError)
+        }
+    }
+
+    func testSavedFastRateStartsAfterDeferredSeek() async throws {
+        let upstream = try RangeFixtureServer(data: videoData())
+        try await withPlayback(upstream, proxy: RangeFixtureServer.automaticProxy()) { controller, _ in
+            controller.setRate(5)
+            controller.seek(to: 0.5)
+            try await waitFor { !controller.isSeeking && controller.player.currentTime().seconds > 1.2 }
+            XCTAssertEqual(controller.seekGeneration, 1)
+            XCTAssertEqual(controller.player.rate, 5)
+            XCTAssertNil(controller.playerError)
+        }
+    }
+
+    func testPrematureFastForwardEndRefillsAtSamePosition() async throws {
+        let upstream = try RangeFixtureServer(data: videoData())
+        try await withPlayback(upstream, proxy: RangeFixtureServer.automaticProxy()) { controller, surface in
+            let player = controller.player
+            try await waitFor { surface.isReadyForDisplay && player.currentTime().seconds > 0.05 }
+            let item = try XCTUnwrap(player.currentItem)
+            // Ask AVFoundation to end early once, leaving the actual timeline intact.
+            let token = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+            ) { note in
+                (note.object as? AVPlayerItem)?.forwardPlaybackEndTime = .invalid
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+            item.forwardPlaybackEndTime = CMTime(seconds: 1.5, preferredTimescale: 600)
+            controller.setRate(5)
+            try await waitFor { !controller.isSeeking && player.currentTime().seconds > 2 }
+            XCTAssertEqual(controller.seekGeneration, 1)
+            XCTAssertTrue(controller.fastForwardUnavailable)
+            XCTAssertEqual(player.rate, 2)
+            XCTAssertTrue(player.currentItem === item)
+            XCTAssertNil(controller.playerError)
+        }
+    }
+
+    func testSavedFastRateFallsBackToTwoWhenKeyframesAreUnavailable() async throws {
+        var data = try videoData()
+        // Clear starts_with_SAP in the first reference of the fixture's v1 SIDX.
+        data[777 + 40 + 8] &= 0x7f
+        let upstream = try RangeFixtureServer(data: data)
+        try await withPlayback(upstream, proxy: RangeFixtureServer.automaticProxy()) { controller, _ in
+            controller.setRate(5)
+            let player = controller.player
+            try await waitFor { player.currentTime().seconds > 1.2 }
+            XCTAssertFalse(controller.usesProxy)
+            XCTAssertTrue(controller.fastForwardUnavailable)
+            XCTAssertEqual(controller.playbackRate, 2)
+            XCTAssertEqual(player.rate, 2)
+            // Native AVKit controls can bypass the in-app speed menu.
+            player.rate = 5
+            try await waitFor { player.rate == 2 && player.currentTime().seconds > 1.6 }
+            controller.setRate(1)
+            let position = player.currentTime().seconds
+            try await waitFor { player.currentTime().seconds > position + 0.3 }
+            XCTAssertEqual(player.rate, 1)
+            XCTAssertNil(controller.playerError)
+        }
     }
 
     func testDirectHLSPlaysAndSeeksWithoutProxyListener() async throws {

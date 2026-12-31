@@ -127,10 +127,14 @@ final class MiniPlayerStore: ObservableObject {
         diagLog(.playback, "MiniPlayerStore.bind: created new controller", details: ["videoID": video.id])
     }
 
-    /// Only invalidate the app's command menu when its label, seek
-    /// availability or PiP visibility changes. Player views observe the
-    /// controller directly, including its high-frequency time and speed.
+    /// Refresh menu state without subscribing to playhead updates.
     private func observeCommands(for controller: PlayerController) {
+        controller.$requestedRate
+            .combineLatest(controller.$fastForwardUnavailable)
+            .removeDuplicates(by: ==)
+            .dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         controller.$isPlaying
             .combineLatest(controller.$isBuffering, controller.$duration, controller.$isPictureInPictureActive)
             .map { playing, buffering, duration, pip in

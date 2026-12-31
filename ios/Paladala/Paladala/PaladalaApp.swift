@@ -293,6 +293,7 @@ struct PaladalaApp: App {
                             UserDefaults.standard.set(rate, forKey: "paladala.playbackRate")
                             miniPlayerStore.controller?.setRate(Float(rate))
                         }
+                        .disabled(rate > 2 && miniPlayerStore.controller?.fastForwardUnavailable == true)
                     }
                 }
                 .disabled(miniPlayerStore.controller == nil || !surfaceVisible)

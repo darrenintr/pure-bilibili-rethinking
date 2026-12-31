@@ -1499,28 +1499,30 @@ private struct VideoToolStrip: View {
     /// speed picker caps out at 2x, which is why this menu
     /// exists despite the system surface).
     private var speedMenu: some View {
-        Menu {
+        let selected = playerController.map { Double($0.playbackRate) } ?? playbackRate
+        return Menu {
             ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 5.0], id: \.self) { rate in
                 Button {
                     Haptics.selection()
                     playbackRate = rate
                     playerController?.setRate(Float(rate))
                 } label: {
-                    if playbackRate == rate {
+                    if selected == rate {
                         Label(rateLabel(rate), systemImage: "checkmark")
                     } else {
                         Text(rateLabel(rate))
                     }
                 }
+                .disabled(rate > 2 && playerController?.fastForwardUnavailable == true)
             }
         } label: {
-            Text(rateLabel(playbackRate))
+            Text(rateLabel(selected))
                 .monospacedDigit()
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("播放速度")
-        .accessibilityValue(rateLabel(playbackRate))
+        .accessibilityValue(rateLabel(selected))
     }
 
     private func rateLabel(_ rate: Double) -> String {
