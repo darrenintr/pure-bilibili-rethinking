@@ -3182,35 +3182,17 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         }
         lines.append(streamInf)
         lines.append(localURL(baseURL: baseURL, path: "video.m3u8"))
-        // Trick-play entry: without an EXT-X-I-FRAME-STREAM-INF
-        // the AVPlayerItem reports canPlayFastForward=false and
-        // AVPlayer clamps every rate to 1x, which is why the
-        // 3x-5x speed menu never had any effect.  The I-frame
-        // media playlist is built from the same validated SIDX
-        // fragments — each DASH fragment begins on a keyframe.
-        var iframeInf = "#EXT-X-I-FRAME-STREAM-INF:"
-        iframeInf += "BANDWIDTH=\(decision.videoPeakBps > 0 ? decision.videoPeakBps : Int64(max(source.video.bandwidth, 1)))"
-        iframeInf += ",CODECS=\"\(source.video.codecs)\""
-        if let width = source.video.width, width > 0,
-           let height = source.video.height, height > 0 {
-            iframeInf += ",RESOLUTION=\(width)x\(height)"
+        if let videoSegments, let frames = DASHIFramePlaylist(index: videoSegments) {
+            lines.append(frames.streamInfo(
+                video: source.video, peak: decision.videoPeakBps,
+                uri: localURL(baseURL: baseURL, path: "video-iframe.m3u8")
+            ))
         }
-        iframeInf += ",URI=\"\(localURL(baseURL: baseURL, path: "video-iframe.m3u8"))\""
-        lines.append(iframeInf)
         lines.append("")
         respondText(connection: connection, connID: connID,
                     body: lines.joined(separator: "\n"))
     }
 
-    /// Trick-play media playlist for AVPlayer fast-forward/rewind.
-    /// Mirrors the SIDX-driven video playlist but tags every
-    /// fragment with EXT-X-BYTERANGE and marks the playlist
-    /// EXT-X-I-FRAMES-ONLY so AVPlayer enables rates above 1x
-    /// (without any I-frame playlist in the master, the item
-    /// reports canPlayFastForward=false and all rates clamp to
-    /// 1x).  Each DASH fragment starts on a keyframe; the
-    /// segments served are the same fragment byte ranges the
-    /// normal playlist uses.
     private func respondIFramePlaylist(connection: NWConnection,
                                        connID: String) {
         guard let (source, _) = snapshot(),
@@ -3248,60 +3230,24 @@ final class LocalHLSProxyServer: @unchecked Sendable {
                          connID: connID)
             return
         }
-        let targetDuration = max(1, Int(
-            index.maxFragmentDuration.rounded(.up)
-        ))
-        var lines: [String] = [
-            "#EXTM3U",
-            "#EXT-X-VERSION:7",
-            "#EXT-X-PLAYLIST-TYPE:VOD",
-            "#EXT-X-TARGETDURATION:\(targetDuration)",
-            "#EXT-X-MEDIA-SEQUENCE:0",
-            "#EXT-X-I-FRAMES-ONLY",
-            "#EXT-X-MAP:URI=\"\(initURL)\"",
-        ]
-        // Only fragments that begin on a keyframe (SAP) can
-        // yield a decodable trick-play frame, so non-SAP
-        // fragments are not listed.  (In practice virtually
-        // every B站 DASH fragment starts with an IDR; this
-        // matters only for rare non-SAP streams.)  EXTINF in
-        // an I-frame playlist spans the time up to the NEXT
-        // LISTED keyframe, so each skipped fragment's duration
-        // is folded into the preceding entry — otherwise the
-        // trick-play timeline would compress and previews
-        // would map to positions ahead of where they belong.
-        var entries: [(idx: Int, length: Int64, span: Double)] = []
-        for (idx, frag) in index.fragments.enumerated() {
-            if frag.startsWithSAP {
-                entries.append((
-                    idx: idx,
-                    length: frag.byteRange.upperBound - frag.byteRange.lowerBound,
-                    span: frag.duration
-                ))
-            } else if !entries.isEmpty {
-                entries[entries.count - 1].span += frag.duration
-            }
+        guard let frames = DASHIFramePlaylist(index: index) else {
+            respondError(connection: connection, status: 404,
+                         reason: "no keyframe timeline", connID: connID)
+            return
         }
-        for entry in entries {
+        let body = frames.mediaPlaylist(map: "#EXT-X-MAP:URI=\"\(initURL)\"") { i, _ in
             let segmentURL = localURL(
                 baseURL: baseURL,
                 path: "segment",
                 queryItems: [
                     URLQueryItem(name: "u", value: encoded),
                     URLQueryItem(name: "k", value: "video"),
-                    URLQueryItem(name: "n", value: "\(entry.idx)")
+                    URLQueryItem(name: "n", value: "\(i)")
                 ]
             )
-            lines.append(
-                "#EXTINF:\(String(format: "%.3f", entry.span)),"
-            )
-            lines.append("#EXT-X-BYTERANGE:\(entry.length)@0")
-            lines.append(segmentURL)
+            return (segmentURL, 0)
         }
-        lines.append("#EXT-X-ENDLIST")
-        lines.append("")
-        respondText(connection: connection, connID: connID,
-                    body: lines.joined(separator: "\n"))
+        respondText(connection: connection, connID: connID, body: body)
     }
 
     private func respondMediaPlaylist(

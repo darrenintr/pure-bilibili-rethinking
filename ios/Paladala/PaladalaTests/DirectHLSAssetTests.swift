@@ -19,6 +19,12 @@ final class DirectHLSAssetTests: XCTestCase {
         XCTAssertTrue(master.contains("URI=\"paladala-hls://manifest/audio.m3u8\""))
         XCTAssertTrue(master.contains("CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"aac\""))
         XCTAssertTrue(master.contains("\npaladala-hls://manifest/video.m3u8\n"))
+        let trickPlay = try XCTUnwrap(master.split(separator: "\n").first {
+            $0.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:")
+        })
+        XCTAssertTrue(trickPlay.contains("CODECS=\"avc1.640028\",RESOLUTION=1920x1080"))
+        XCTAssertTrue(trickPlay.contains("URI=\"paladala-hls://manifest/video-iframe.m3u8\""))
+        XCTAssertFalse(trickPlay.contains("AUDIO"))
 
         let video = try playlist("video", in: playlists)
         XCTAssertTrue(video.contains("#EXT-X-TARGETDURATION:3\n"))
@@ -27,10 +33,24 @@ final class DirectHLSAssetTests: XCTestCase {
         XCTAssertTrue(video.contains("#EXTINF:2.010000,\n#EXT-X-BYTERANGE:250@210\n\(backup.absoluteString)\n"))
         XCTAssertTrue(video.hasSuffix("#EXT-X-ENDLIST\n"))
         XCTAssertFalse(video.contains(primary.absoluteString))
+        let frames = try playlist("video-iframe", in: playlists)
+        XCTAssertTrue(frames.contains("#EXT-X-I-FRAMES-ONLY\n"))
+        XCTAssertEqual(frames.replacingOccurrences(of: "#EXT-X-I-FRAMES-ONLY\n", with: ""), video)
 
         let audio = try playlist("audio", in: playlists)
         XCTAssertTrue(audio.contains("#EXT-X-MAP:URI=\"\(audioURL.absoluteString)\",BYTERANGE=\"64@16\""))
         XCTAssertFalse(audio.contains(backup.absoluteString))
+    }
+
+    func testSkippedNonKeyframeExtendsPreviousSpanAndTargetDuration() throws {
+        let url = URL(string: "https://cdn.example/video.m4s")!
+        let prepared = LocalHLSProxyServer.PreparedPlayback(video: preparedTrack(secondSAP: false), audio: nil)
+        let playlists = try makePlaylists(playback: playback(video: track(url)), prepared: prepared)
+        let frames = try playlist("video-iframe", in: playlists)
+        XCTAssertTrue(frames.contains("#EXT-X-TARGETDURATION:4\n"))
+        XCTAssertTrue(frames.contains("#EXTINF:3.260000,\n#EXT-X-BYTERANGE:100@100\n"))
+        XCTAssertFalse(frames.contains("250@210"))
+        XCTAssertTrue(try playlist("video", in: playlists).contains("250@210"))
     }
 
     func testMasterPreservesHEVCProfileAndLevel() throws {
@@ -52,6 +72,7 @@ final class DirectHLSAssetTests: XCTestCase {
         let master = try playlist("master", in: playlists)
         XCTAssertFalse(master.contains("AUDIO"))
         XCTAssertFalse(master.contains("INDEPENDENT-SEGMENTS"))
+        XCTAssertFalse(master.contains("I-FRAME-STREAM-INF"))
         let video = try playlist("video", in: playlists)
         XCTAssertTrue(video.contains("http://127.0.0.1:9012/video.m4s?a=%22"))
         XCTAssertEqual(try DirectHLSAsset(playback: playback, prepared: prepared).asset.url.lastPathComponent,
@@ -150,14 +171,14 @@ final class DirectHLSAssetTests: XCTestCase {
     }
 
     private func preparedTrack(
-        upstreamIndex: Int = 0, startsWithSAP: Bool = true,
+        upstreamIndex: Int = 0, startsWithSAP: Bool = true, secondSAP: Bool = true,
         secondRange: Range<Int64> = 210..<460, secondDuration: Double = 2.01
     ) -> LocalHLSProxyServer.PreparedTrack {
         let fragments = [
             MediaFragment(byteRange: 100..<200, startTime: 0, duration: 1.25,
                           startsWithSAP: startsWithSAP, startPrefixHex: nil),
             MediaFragment(byteRange: secondRange, startTime: 1.25, duration: secondDuration,
-                          startsWithSAP: true, startPrefixHex: nil),
+                          startsWithSAP: secondSAP, startPrefixHex: nil),
         ]
         let index = TrackSegmentIndex(initializationRange: 16..<80, fragments: fragments, timescale: 1_000,
                                       firstMediaOffset: 100, sidxRange: 80..<100, totalDuration: 3.26)

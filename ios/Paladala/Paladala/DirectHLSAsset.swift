@@ -56,9 +56,10 @@ final class DirectHLSAsset: @unchecked Sendable {
         let masterURL = baseURL.appendingPathComponent("master.m3u8")
         let videoURL = baseURL.appendingPathComponent("video.m3u8")
         let audioURL = baseURL.appendingPathComponent("audio.m3u8")
-        var playlists = [videoURL: try mediaPlaylist(for: dash.video, prepared: prepared.video)]
+        let video = try mediaPlaylist(for: dash.video, prepared: prepared.video)
+        var playlists = [videoURL: video.data]
         if let audio = dash.audio, let preparedAudio = prepared.audio {
-            playlists[audioURL] = try mediaPlaylist(for: audio, prepared: preparedAudio)
+            playlists[audioURL] = try mediaPlaylist(for: audio, prepared: preparedAudio).data
         }
         let bandwidth = LocalHLSProxyServer.masterPlaylistBandwidthDecision(
             declaredVideoBps: dash.video.bandwidth,
@@ -85,14 +86,24 @@ final class DirectHLSAsset: @unchecked Sendable {
             variant += ",RESOLUTION=\(width)x\(height)"
         }
         if dash.audio != nil { variant += ",AUDIO=\"aac\"" }
-        master += [variant, videoURL.absoluteString, ""]
+        master += [variant, videoURL.absoluteString]
+        if let frames = DASHIFramePlaylist(index: prepared.video.index) {
+            let url = baseURL.appendingPathComponent("video-iframe.m3u8")
+            master.append(frames.streamInfo(video: dash.video, peak: bandwidth.videoPeakBps,
+                                            uri: url.absoluteString))
+            let playlist = frames.mediaPlaylist(map: video.map) { _, range in
+                (video.uri, range.lowerBound)
+            }
+            playlists[url] = Data(playlist.utf8)
+        }
+        master.append("")
         playlists[masterURL] = Data(master.joined(separator: "\n").utf8)
         return playlists
     }
 
     private static func mediaPlaylist(
         for track: BiliDashSource.Track, prepared: LocalHLSProxyServer.PreparedTrack
-    ) throws -> Data {
+    ) throws -> (data: Data, map: String, uri: String) {
         let candidates = [track.baseURL] + track.backupURLs
         guard candidates.indices.contains(prepared.upstreamIndex) else {
             throw PreparationError.invalidCDNURL
@@ -138,7 +149,7 @@ final class DirectHLSAsset: @unchecked Sendable {
         let lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD",
                      "#EXT-X-TARGETDURATION:\(Int(maxDuration.rounded(.up)))", "#EXT-X-MEDIA-SEQUENCE:0", map]
             + segments + ["#EXT-X-ENDLIST", ""]
-        return Data(lines.joined(separator: "\n").utf8)
+        return (Data(lines.joined(separator: "\n").utf8), map, uri)
     }
 
     private static func hlsByteRange(_ range: Range<Int64>) -> String {
@@ -194,5 +205,56 @@ final class DirectHLSAsset: @unchecked Sendable {
             request.finishLoading()
             return true
         }
+    }
+}
+
+/// Both DASH transports use the same keyframe timeline. Direct requests use
+/// absolute CDN offsets, while the proxy exposes each fragment at offset zero.
+struct DASHIFramePlaylist {
+    private var entries: [(index: Int, range: Range<Int64>, duration: Double)] = []
+    private let targetDuration: Int
+
+    init?(index: TrackSegmentIndex) {
+        // Omitting a leading non-SAP fragment would shift the whole timeline.
+        guard index.fragments.first?.startsWithSAP == true else { return nil }
+        for (i, fragment) in index.fragments.enumerated() {
+            if fragment.startsWithSAP {
+                entries.append((i, fragment.byteRange, fragment.duration))
+            } else {
+                // EXTINF spans the time until the next listed keyframe.
+                entries[entries.count - 1].duration += fragment.duration
+            }
+        }
+        guard let longest = entries.lazy.map(\.duration).max(),
+              longest > 0, longest <= Double(Int32.max) else { return nil }
+        targetDuration = Int(longest.rounded(.up))
+    }
+
+    func streamInfo(video: BiliDashSource.Track, peak: Int64, uri: String) -> String {
+        // AVPlayer fetches whole fragments. Allow the same headroom as
+        // the regular variant, even when the clip has a low measured peak.
+        let bandwidth = max(1, video.bandwidth, Int((Double(peak) * 1.15).rounded(.up)))
+        var line = "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=\(bandwidth),CODECS=\"\(video.codecs)\""
+        if let width = video.width, let height = video.height, width > 0, height > 0 {
+            line += ",RESOLUTION=\(width)x\(height)"
+        }
+        return line + ",URI=\"\(uri)\""
+    }
+
+    func mediaPlaylist(
+        map: String, location: (Int, Range<Int64>) -> (uri: String, offset: Int64)
+    ) -> String {
+        var lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD",
+                     "#EXT-X-TARGETDURATION:\(targetDuration)", "#EXT-X-MEDIA-SEQUENCE:0",
+                     "#EXT-X-I-FRAMES-ONLY", map]
+        let locale = Locale(identifier: "en_US_POSIX")
+        for entry in entries {
+            let (uri, offset) = location(entry.index, entry.range)
+            let duration = String(format: "%.6f", locale: locale, entry.duration)
+            let length = entry.range.upperBound - entry.range.lowerBound
+            lines += ["#EXTINF:\(duration),", "#EXT-X-BYTERANGE:\(length)@\(offset)", uri]
+        }
+        lines += ["#EXT-X-ENDLIST", ""]
+        return lines.joined(separator: "\n")
     }
 }
