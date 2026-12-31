@@ -84,7 +84,7 @@ final class SleepTimer: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if Task.isCancelled { return }
-                await self?.tickOnce()
+                self?.tickOnce()
             }
         }
     }

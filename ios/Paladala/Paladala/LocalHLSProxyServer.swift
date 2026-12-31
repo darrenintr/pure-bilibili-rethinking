@@ -672,7 +672,9 @@ final class LocalHLSProxyServer: @unchecked Sendable {
             )
             guard result == 0 else { continue }
             let name = String(cString: interface.pointee.ifa_name)
-            let address = String(cString: host)
+            let address = host.withUnsafeBytes { bytes in
+                String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+            }
             let score: Int
             if name == "en0" {
                 score = 0
@@ -2920,7 +2922,7 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         case "/version":
             respondVersion(connection: connection, connID: connID)
         case "/diag":
-            respondDiag(connection: connection, connID: connID)
+            Task { await respondDiag(connection: connection, connID: connID) }
         case "/init":
             if isLocal {
                 proxyLocalSegment(
@@ -2987,13 +2989,14 @@ final class LocalHLSProxyServer: @unchecked Sendable {
         )
     }
 
-    private func respondDiag(connection: NWConnection, connID: String) {
+    private func respondDiag(connection: NWConnection, connID: String) async {
+        let version = await AppVersion.identity
         let text = """
-        \(AppVersion.current.versionLine)
-        Marketing: \(AppVersion.current.marketingVersion)
-        Build: \(AppVersion.current.buildNumber)
-        Fingerprint: \(AppVersion.current.identifier)
-        Release: \(AppVersion.current.releaseType)
+        \(version.versionLine)
+        Marketing: \(version.marketingVersion)
+        Build: \(version.buildNumber)
+        Fingerprint: \(version.identifier)
+        Release: \(version.releaseType)
         State: \(currentState)
         """
         respondText(
@@ -6162,9 +6165,7 @@ private final class StreamingProxyTask: NSObject, URLSessionDataDelegate, @unche
                 connection: connection,
                 sendGroup: sendGroup,
                 status: 200,
-                contentType: server.mimeType(
-                    for: upstream.pathExtension
-                ) ?? "application/octet-stream",
+                contentType: server.mimeType(for: upstream.pathExtension),
                 contentLength: nil,
                 connID: connID
             )

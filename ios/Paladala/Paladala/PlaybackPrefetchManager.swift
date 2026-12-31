@@ -676,8 +676,7 @@ actor PlaybackPrefetchManager {
             ranges.append(lower..<upper)
         }
 
-        nonisolated(unsafe) let writeHandle = handle
-        final class OffsetWriter: @unchecked Sendable {
+        final class OffsetWriter: Sendable {
             private let lock = NSLock()
             func write(_ data: Data, at offset: UInt64, handle: FileHandle) throws {
                 lock.lock()
@@ -722,7 +721,7 @@ actor PlaybackPrefetchManager {
                           actual.total == total, data.count == range.count else {
                         throw PrefetchError.ioFailure("invalid prefetch byte range")
                     }
-                    try writer.write(data, at: UInt64(range.lowerBound), handle: writeHandle)
+                    try writer.write(data, at: UInt64(range.lowerBound), handle: handle)
                 }
             }
             try await group.waitForAll()

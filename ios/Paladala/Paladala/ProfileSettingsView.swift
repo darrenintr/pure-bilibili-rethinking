@@ -42,6 +42,7 @@ struct ProfileSettingsView: View {
     @StateObject private var profileModel = ProfileViewModel()
     @AppStorage("paladala.themeMode") private var themeMode: ThemeMode = .system
     @State private var showingOnboarding = false
+    @State private var appVersion: AppVersionInfo?
     @AppStorage("paladala.danmakuEnabled") private var danmakuEnabled = true
     @AppStorage("paladala.backgroundAudio") private var backgroundAudio = false
     /// When `true` (default), navigating away from a playing
@@ -287,14 +288,20 @@ struct ProfileSettingsView: View {
             // inside.
             Section("關於") {
                 NavigationLink {
-                    AboutView()
+                    if let appVersion {
+                        AboutView(version: appVersion)
+                    } else {
+                        ProgressView().task { appVersion = await AppVersion.identity }
+                    }
                 } label: {
                     PluginRow(
                         title: "關於 Paladala",
-                        subtitle: "\(AppVersion.current.versionLine) · \(AppVersion.current.identifierDisplay)",
+                        subtitle: appVersion.map { "\($0.versionLine) · \($0.identifierDisplay)" }
+                            ?? AppVersion.current.versionLine,
                         symbol: "info.circle"
                     )
                 }
+                .task { appVersion = await AppVersion.identity }
             }
 
             Section("系統與診斷") {

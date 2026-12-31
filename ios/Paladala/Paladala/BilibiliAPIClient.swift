@@ -769,18 +769,19 @@ final class BilibiliAPIClient: @unchecked Sendable {
                 anonymousRequest: true
             )
         }
+        let responseCode = payload.code.map(String.init) ?? "missing"
         do {
             try payload.requireOK()
         } catch {
             diagLog(.network, "searchVideos upstream error",
                     details: ["keywordLen": "\(keyword.count)", "page": page, "error": "\(error)",
-                              "code": payload.code])
+                              "code": responseCode])
             throw error
         }
         let decoded = payload.value?.videos.map(\.model) ?? []
         diagLog(.network, "searchVideos completed",
                 details: ["keywordLen": "\(keyword.count)", "page": page, "decoded": decoded.count,
-                          "code": payload.code,
+                          "code": responseCode,
                           "valueNil": payload.value == nil,
                           "itemCount": payload.value?.item?.count ?? -1,
                           "listCount": payload.value?.list?.count ?? -1,

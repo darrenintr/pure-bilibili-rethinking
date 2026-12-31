@@ -354,17 +354,6 @@ final class CDNManager: ObservableObject {
     nonisolated static let backupHosts = ["upos-sz-upcdnbda2.bilivideo.com", "upos-sz-mirrorhw.bilivideo.com"]
 
     nonisolated static let cdnSuffixes = ["bilivideo.com", "acgvideo.com", "acgvideo.cn"]
-    // `Regex<Substring>` isn't `Sendable` (the underlying
-    // regex engine keeps an internal cache for thread-local
-    // matchers), so a plain `nonisolated let` is rejected by
-    // Swift 6 strict concurrency. The regex literal is a
-    // compile-time constant — it never mutates at runtime —
-    // so `nonisolated(unsafe)` is the right marker: callers
-    // must not write to it, and the engine's non-Sendable
-    // cache is a "may produce data races if the regex is
-    // shared across threads" hazard the marker opts out of
-    // (acceptable here because `Regex.firstMatch` only reads).
-    nonisolated(unsafe) static let hostLabelRegex = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
     nonisolated func normalize(host: String) -> String? {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -375,23 +364,12 @@ final class CDNManager: ObservableObject {
         }
 
         let prefix = trimmedHost.dropLast(suffix.count + 1)
-        // `Regex.firstMatch(in:)` is `throws` (the regex
-        // engine reports allocation failures that way
-        // rather than via `Optional`); the `prefix`
-        // walk here can't actually fail for an in-memory
-        // `String` we've already trimmed + lowercased to
-        // a max of 253 chars, so `try!` is a sound
-        // shorthand for "the regex engine is fine on
-        // 64-byte label strings, if it ever isn't we'd
-        // rather crash than accept a bad host". The
-        // outer `try` on `prefix.split` is the same
-        // idea: the `String.split(separator:)` overload
-        // was marked `throws` for memory-pressure parity
-        // with the regex variant.
-        guard !prefix.isEmpty, try prefix.split(separator: ".").allSatisfy({ try! Self.hostLabelRegex.firstMatch(in: String($0)) != nil }) else {
+        let label = /[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/
+        guard !prefix.isEmpty,
+              prefix.split(separator: ".").allSatisfy({ $0.wholeMatch(of: label) != nil }) else {
             return nil
         }
-        
+
         return trimmedHost
     }
 

@@ -24,6 +24,11 @@
 
 import Foundation
 import CryptoKit
+#if canImport(MarketplaceKit)
+import MarketplaceKit
+#else
+import StoreKit
+#endif
 
 // MARK: - Release type
 
@@ -71,7 +76,7 @@ enum ReleaseType: String, Codable, CaseIterable, Sendable {
 // MARK: - AppVersionInfo
 
 /// Snapshot of the running build's identity.  Immutable; the
-/// `AppVersion.current` singleton is computed once at first
+/// `AppVersion.identity` snapshot is computed once at first
 /// access and reused for the lifetime of the process.
 struct AppVersionInfo: Equatable, Sendable {
     let bundleId: String
@@ -104,27 +109,30 @@ struct AppVersionInfo: Equatable, Sendable {
 
 // MARK: - AppVersion
 
-/// Singleton accessor for the running build's identity.
-enum AppVersion {
+/// Read version strings synchronously for requests and diagnostics. Only
+/// consumers of the fingerprint or release type need to await the distributor.
+struct AppVersion: Sendable {
+    static let current = AppVersion()
+    let marketingVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+    var versionLine: String { "\(marketingVersion) (\(buildNumber))" }
 
-    /// Computed once on first access.  All About-page reads go
-    /// through this so the same identifier is rendered no
-    /// matter how many times the view re-evaluates.
-    static let current: AppVersionInfo = make()
+    private static let identityTask = Task { await make() }
+    static var identity: AppVersionInfo {
+        get async { await identityTask.value }
+    }
 
-    // MARK: Build it
-
-    private static func make() -> AppVersionInfo {
+    private static func make() async -> AppVersionInfo {
         let bundle = Bundle.main
         let bundleId = bundle.bundleIdentifier ?? "unknown.bundle"
-        let marketing = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0"
-        let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "0"
+        let marketing = current.marketingVersion
+        let build = current.buildNumber
         let commit = trimmed(bundle.object(forInfoDictionaryKey: "BPBuildCommit") as? String)
         let date = parseDate(bundle.object(forInfoDictionaryKey: "BPBuildDate") as? String)
         let epoch = trimmed(bundle.object(forInfoDictionaryKey: "BPBuildEpoch") as? String)
         let salt = trimmed(bundle.object(forInfoDictionaryKey: "BPBuildIdentifierSalt") as? String)
         let channel = trimmed(bundle.object(forInfoDictionaryKey: "BPBuildChannel") as? String) ?? "local"
-        let release = detectReleaseType()
+        let release = await detectReleaseType()
 
         let inputs: [String: String] = [
             "bundleId": bundleId,
@@ -187,54 +195,33 @@ enum AppVersion {
 
     // MARK: Release-type detection
 
-    /// Decide which `ReleaseType` best describes the
-    /// currently-running binary.  Order matters:
-    ///   1. `#if DEBUG` always wins (a debug build, even one
-    ///      that happens to have a provisioning profile
-    ///      attached, is still a debug build).
-    ///   2. TestFlight is the next-most-specific branch
-    ///      because the AppStore receipt exists but the
-    ///      receipt is the sandbox flavour and the
-    ///      embedded.mobileprovision is the TestFlight
-    ///      flavour.
-    ///   3. AppStore: a non-empty receipt and no
-    ///      provisioning profile.
-    ///   4. Enterprise: a provisioning profile that allows
-    ///      all devices.
-    ///   5. Sideload: an unsigned binary the user dragged
-    ///      into iTunes / Sideloadly / etc. — no receipt
-    ///      and no provisioning profile.
-    static func detectReleaseType() -> ReleaseType {
+    static func detectReleaseType() async -> ReleaseType {
         #if DEBUG
         return .debug
         #else
-        let bundle = Bundle.main
-        let receiptURL = bundle.appStoreReceiptURL
-        let receiptPath = receiptURL?.path
-        let receiptExists = receiptPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
-        let provisionURL = bundle.url(forResource: "embedded", withExtension: "mobileprovision")
-        let provisionExists = provisionURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-
-        if provisionExists, let url = provisionURL,
-           let provisionsAll = readProvisionBool(url: url, key: "ProvisionsAllDevices"),
-           provisionsAll {
+        let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
+        if let profile, let data = try? Data(contentsOf: profile), provisionsAllDevices(data) {
             return .enterprise
         }
-        if receiptExists, let url = receiptURL,
-           isTestFlightReceipt(at: url) {
-            return .testflight
+
+        #if canImport(MarketplaceKit)
+        if !ProcessInfo.processInfo.isiOSAppOnMac, let distributor = try? await AppDistributor.current {
+            switch distributor {
+            case .appStore: return .appStore
+            case .testFlight: return .testflight
+            case .marketplace, .web: return .sideload
+            case .other: break
+            @unknown default: break
+            }
         }
-        if receiptExists {
-            return .appStore
+        #else
+        // Mac Catalyst does not provide MarketplaceKit.
+        if case let .verified(transaction) = try? await AppTransaction.shared {
+            if transaction.environment == .production { return .appStore }
+            if transaction.environment == .sandbox { return .testflight }
         }
-        if provisionExists {
-            // A signed-but-not-receipt build (e.g. an
-            // internal-distribution IPA with a developer
-            // provisioning profile). Treat as sideload so
-            // the About page surfaces the real story.
-            return .sideload
-        }
-        return .unknown
+        #endif
+        return profile == nil ? .unknown : .sideload
         #endif
     }
 
@@ -273,51 +260,15 @@ enum AppVersion {
         return alt.date(from: raw)
     }
 
-    /// Read a top-level boolean key from an
-    /// embedded.mobileprovision file.  The file is a CMS
-    /// envelope; we only need to peek at the
-    /// `ProvisionsAllDevices` key, so a regex over the
-    /// plain-text portions of the plist is enough — full
-    /// ASN.1 parsing is overkill here.
-    private static func readProvisionBool(url: URL, key: String) -> Bool? {
-        guard let data = try? Data(contentsOf: url),
-              let text = String(data: data, encoding: .ascii) else {
-            return nil
-        }
-        // Match `<key>ProvisionsAllDevices</key>` followed by
-        // a `<true/>` or `<false/>` element.
-        let pattern = "<\(key)>\\s*</?key>\\s*<(true|false)/?>"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return nil
-        }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              match.numberOfRanges >= 2,
-              let valueRange = Range(match.range(at: 1), in: text) else {
-            return nil
-        }
-        return text[valueRange] == "true"
-    }
-
-    /// TestFlight receipts live at the same `appStoreReceiptURL`
-    /// as App Store receipts but their ASN.1 payload carries
-    /// an OID for the production/sandbox environment.  The
-    /// public API only exposes the receipt as opaque bytes, so
-    /// we sniff the first ~32 bytes for the well-known TestFlight
-    /// ASN.1 prefix `1.2.840.113635.100.6.3.X` (X is 1 for
-    /// sandbox, 2 for production).  Falls through to
-    /// `appStore` when the sniff fails, which is the safe
-    /// default.
-    private static func isTestFlightReceipt(at url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        let data = (try? handle.read(upToCount: 4096)) ?? Data()
-        if data.isEmpty { return false }
-        // Look for the sandbox environment OID.  Receipts are
-        // small (a few hundred bytes) so 4 KB covers the whole
-        // ASN.1 wrapper in practice.
-        let needle: [UInt8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x14, 0x01, 0x01] // 1.2.840.113635
-        return data.range(of: Data(needle)) != nil
+    /// The enterprise label uses the profile's embedded XML property list.
+    /// The surrounding binary envelope is not a text document.
+    static func provisionsAllDevices(_ profile: Data) -> Bool {
+        guard let start = profile.range(of: Data("<plist".utf8))?.lowerBound,
+              let end = profile.range(of: Data("</plist>".utf8), in: start..<profile.endIndex)?.upperBound,
+              let fields = try? PropertyListSerialization.propertyList(
+                from: profile[start..<end], format: nil
+              ) as? [String: Any] else { return false }
+        return fields["ProvisionsAllDevices"] as? Bool == true
     }
 }
 

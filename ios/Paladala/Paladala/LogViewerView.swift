@@ -296,9 +296,8 @@ struct LogViewerView: View {
         // caption 是 Telegram 消息下方显示的小字。带上
         // App 版本 + build identifier，channel 端能立刻看
         // 到是哪个构建出的报告，不用点开文件。
-        let caption =
-            "Paladala iOS — \(AppVersion.current.versionLine)"
-            + " — \(AppVersion.current.identifierDisplay)"
+        let version = await AppVersion.identity
+        let caption = "Paladala iOS — \(version.versionLine) — \(version.identifierDisplay)"
         do {
             let result = try await TelegramLogReporter.shared.upload(
                 fileURL: url, caption: caption

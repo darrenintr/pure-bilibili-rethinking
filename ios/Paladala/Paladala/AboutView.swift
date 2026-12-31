@@ -9,7 +9,7 @@
 //  "检查更新" action that hits the GitHub Releases API for
 //  the project's public repository.
 //
-//  Identity values come from `AppVersion.current` — see
+//  Identity values come from `AppVersion.identity` — see
 //  AppVersion.swift for the fingerprint algorithm and the
 //  fallback path used by local dev builds.
 //
@@ -26,7 +26,7 @@ struct AboutView: View {
         "https://github.com/darrenintr/pure-bilibili-rethinking/releases"
     )
 
-    @State private var version = AppVersion.current
+    let version: AppVersionInfo
     @State private var copyToast: String? = nil
     @State private var updateState: UpdateState = .idle
     @StateObject private var updateManager = UpdateManager.shared

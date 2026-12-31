@@ -3,8 +3,6 @@ import Foundation
 import UIKit
 import UserNotifications
 
-extension BGAppRefreshTask: @unchecked Sendable {}
-
 /// Background-driven "follow" notification pipeline.
 ///
 /// Bilibili doesn't push notifications to *us* — the official
@@ -115,18 +113,19 @@ final class FollowNotificationService: NSObject, UNUserNotificationCenterDelegat
     /// with `NSInternalInconsistencyException`, so we guard
     /// the call here rather than relying on the app to call
     /// it exactly once.
+    @MainActor
     func registerBackgroundHandler() {
         guard !didRegisterBackgroundHandler else { return }
         didRegisterBackgroundHandler = true
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.backgroundTaskIdentifier,
-            using: DispatchQueue.global(qos: .utility)
+            using: .main
         ) { [weak self] task in
-            guard let refresh = task as? BGAppRefreshTask else {
+            guard let self, let refresh = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
                 return
             }
-            self?.handle(refreshTask: refresh)
+            self.handle(refreshTask: refresh)
         }
     }
 
@@ -189,76 +188,63 @@ final class FollowNotificationService: NSObject, UNUserNotificationCenterDelegat
 
     // MARK: BGAppRefreshTask handler
 
+    // Keep the non-Sendable system task on the registration queue.
+    // The poll, timeout and OS expiration can race to finish it.
+    @MainActor
     private func handle(refreshTask: BGAppRefreshTask) {
-        // The OS only gives us ~30 s; expire the task
-        // explicitly so a slow network call doesn't burn
-        // the entire budget. 30 s is the documented
-        // BGAppRefreshTask limit.
-        //
-        // PR-C Task 3: the original implementation used a
-        // `DispatchWorkItem` scheduled via
-        // `DispatchQueue.main.asyncAfter`. Task.sleep is
-        // cancellable, so we hold a handle to the Task and
-        // cancel it from `expirationHandler` and from the
-        // `runPoll` defer block — preserving the same
-        // cancellation contract the work item had.
+        guard !pollInFlight else {
+            refreshTask.setTaskCompleted(success: false)
+            return
+        }
+        pollInFlight = true
+        let pollTask = Task { await runPoll() }
+        var completed = false
+        let finish: @MainActor @Sendable (Bool) -> Void = { success in
+            guard !completed else { return }
+            completed = true
+            pollTask.cancel()
+            self.pollInFlight = false
+            self.scheduleNextPoll()
+            refreshTask.setTaskCompleted(success: success)
+        }
+
         let timeoutTask = Task {
-            try? await Task.sleep(nanoseconds: 25_000_000_000)
-            if Task.isCancelled { return }
-            refreshTask.setTaskCompleted(success: false)
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            finish(false)
         }
-
-        refreshTask.expirationHandler = { [weak self] in
+        refreshTask.expirationHandler = { @Sendable in
             timeoutTask.cancel()
-            self?.pollInFlight = false
-            refreshTask.setTaskCompleted(success: false)
+            Task { @MainActor in finish(false) }
         }
-
-        Task { [weak self] in
-            await self?.runPoll(refreshTask: refreshTask, timeoutTask: timeoutTask)
+        Task {
+            let success = await pollTask.value
+            timeoutTask.cancel()
+            finish(success)
         }
     }
 
     @MainActor
-    private func runPoll(
-        refreshTask: BGAppRefreshTask,
-        // PR-C Task 3: timeout is now a cancellable `Task`
-        // (see `handle(refreshTask:)`) so the type changed
-        // from `DispatchWorkItem` to `Task<Void, Never>`. The
-        // cancellation contract is identical — `.cancel()`
-        // stops the body before it touches `refreshTask`.
-        timeoutTask: Task<Void, Never>
-    ) async {
-        defer {
-            timeoutTask.cancel()
-            pollInFlight = false
-            scheduleNextPoll()
-        }
-        pollInFlight = true
-
+    private func runPoll() async -> Bool {
         guard isEnabled else {
             diagLog(.notification, "follow poll skipped: disabled by user")
-            refreshTask.setTaskCompleted(success: true)
-            return
+            return true
         }
         guard let repository else {
             diagLog(.notification, "follow poll skipped: no repository")
-            refreshTask.setTaskCompleted(success: false)
-            return
+            return false
         }
         guard await repository.apiClient.hasAuthenticatedSession() else {
             diagLog(.notification, "follow poll skipped: anonymous")
-            refreshTask.setTaskCompleted(success: true)
-            return
+            return true
         }
 
         do {
             try await poll(repository: repository)
-            refreshTask.setTaskCompleted(success: true)
+            return true
         } catch {
             diagLog(.notification, "follow poll failed",
                     details: ["error": error.localizedDescription])
-            refreshTask.setTaskCompleted(success: false)
+            return false
         }
     }
 

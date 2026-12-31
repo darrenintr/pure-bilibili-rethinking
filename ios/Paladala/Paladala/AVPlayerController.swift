@@ -348,29 +348,24 @@ final class PlayerController: ObservableObject {
     let player: AVPlayer
     private var playerItem: AVPlayerItem
     @Published private(set) var presentationSize: CGSize = .zero
-    /// Backing media for the player item.  Typed as the broad
-    /// `AVAsset` so the composition path (an
-    /// `AVMutableComposition` of two local mp4 tracks) and the
-    /// upstream paths (`AVURLAsset` for live HLS, legacy MP4,
-    /// or proxy m3u8) can both stash their asset here without
-    /// casts.  The reference is retained for symmetry with the
-    /// previous `let asset` shape and so future error-recovery
-    /// hooks (e.g. reloading the asset on a stale-manifest
-    /// diagnostic) have somewhere to reach the live object.
-    private let asset: AVAsset
-    /// Original `BiliPlayback` for retry.  Kept so
-    /// `retryPlayback()` can re-stand the local proxy and
-    /// hand AVPlayer a fresh manifest without the caller
-    /// having to re-supply the DASH source.  Direct-asset
-    /// (live / legacy MP4) paths reuse `asset` directly and
-    /// don't read this.
+    /// Direct URLs bind immediately. Downloads and DASH both use the
+    /// cancellable preparation task, including on retry.
+    private enum Preparation {
+        case merged(video: URL, audio: URL?)
+        case dash
+    }
+
+    private let preparation: Preparation?
     private let originalPlayback: BiliPlayback
     enum DASHMode {
         case automatic
         case proxyOnly
     }
 
-    private let needsDASHPreparation: Bool
+    private var needsDASHPreparation: Bool {
+        if case .dash = preparation { return true }
+        return false
+    }
     private var dashMode: DASHMode
     // AVAssetResourceLoader holds its delegate weakly. Keep it and the exact
     // validated indexes alive until the item is retired or handed to loopback.
@@ -580,107 +575,21 @@ final class PlayerController: ObservableObject {
         }()
         let playback = CDNManager.shared.rewrite(playback, pinHost: pinHost)
         let referer = playback.referer.absoluteString
-        var asset: AVAsset
-        let needsDASHPreparation: Bool
-        var initialPlayerError: PlayerPlaybackError?
-
-        // Fast path: a downloaded video with the merged
-        // mp4 files on disk.  We play both tracks through
-        // an `AVMutableComposition` and skip the local HLS
-        // proxy entirely.  This eliminates the upstream-
-        // offset byte-range math that broke every time
-        // B 站 shifted `track.initializationRange.offset` /
-        // `track.mediaStartOffset`, and removes the
-        // proxy as a single point of failure for offline
-        // playback.  The composition reuses the same
-        // underlying media data the proxy would have read,
-        // so there is no extra disk cost.
-        if let merged = playback.localContext?.mergedVideo,
-           FileManager.default.fileExists(atPath: merged.path) {
-            let videoURL = merged
-            let audioURL = playback.localContext?.mergedAudio
-            // Build the composition synchronously — the
-            // assets are on local disk so track discovery
-            // does not need the network.  If audio is
-            // missing or unreadable we fall back to
-            // video-only (the user still sees the picture
-            // and gets a clear diagnostic line rather than
-            // a black screen).
-            let videoAsset = AVURLAsset(url: videoURL)
-            var insertDuration: CMTime = .positiveInfinity
-            if let videoTrack = videoAsset.tracks(withMediaType: .video).first {
-                insertDuration = videoTrack.timeRange.duration
-            }
-            let composition = AVMutableComposition()
-            if let compVideoTrack = composition.addMutableTrack(
-                withMediaType: .video,
-                preferredTrackID: kCMPersistentTrackID_Invalid
-            ), let sourceVideoTrack = videoAsset
-                .tracks(withMediaType: .video).first {
-                do {
-                    try compVideoTrack.insertTimeRange(
-                        CMTimeRange(start: .zero, duration: insertDuration),
-                        of: sourceVideoTrack,
-                        at: .zero
-                    )
-                } catch {
-                    diagLog(.playback,
-                            "merge video insert failed",
-                            details: ["error": error.localizedDescription])
-                }
-            }
-            var audioAttached = false
-            if let audioURL,
-               FileManager.default.fileExists(atPath: audioURL.path) {
-                let audioAsset = AVURLAsset(url: audioURL)
-                if let compAudioTrack = composition.addMutableTrack(
-                    withMediaType: .audio,
-                    preferredTrackID: kCMPersistentTrackID_Invalid
-                ), let sourceAudioTrack = audioAsset
-                    .tracks(withMediaType: .audio).first {
-                    let audioDuration = sourceAudioTrack.timeRange.duration
-                    // `CMTime` doesn't conform to `Comparable`,
-                    // so we use the C interop helper
-                    // `CMTimeMinimum(...)` rather than Swift's
-                    // `min(_:_:)`.  Clamping the audio slice to
-                    // the video length keeps the two tracks
-                    // aligned even when the upstream audio
-                    // track runs a fraction of a second
-                    // longer (a known quirk of B站 DASH audio
-                    // tracks where the publisher pads the
-                    // tail with silence).
-                    let slice = CMTimeRange(
-                        start: .zero,
-                        duration: CMTimeMinimum(audioDuration,
-                                                insertDuration)
-                    )
-                    do {
-                        try compAudioTrack.insertTimeRange(
-                            slice, of: sourceAudioTrack, at: .zero
-                        )
-                        audioAttached = true
-                    } catch {
-                        diagLog(.playback,
-                                "merge audio insert failed",
-                                details: ["error": error.localizedDescription])
-                    }
-                }
-            }
-            asset = composition
-            needsDASHPreparation = false
-            diagLog(.playback,
-                    "AVPlayerController bound to merged local mp4",
-                    details: [
-                        "video": videoURL.lastPathComponent,
-                        "audio": audioURL?.lastPathComponent ?? "none",
-                        "audioAttached": audioAttached,
-                        "durationSec":
-                            CMTimeGetSeconds(insertDuration)
-                    ])
+        let preparation: Preparation?
+        if let video = playback.localContext?.mergedVideo,
+           FileManager.default.fileExists(atPath: video.path) {
+            preparation = .merged(video: video, audio: playback.localContext?.mergedAudio)
         } else if playback.dash != nil {
-            // Defer the first item until we have a validated DASH index.
+            preparation = .dash
+        } else {
+            preparation = nil
+        }
+
+        let asset: AVAsset
+        var initialPlayerError: PlayerPlaybackError?
+        if preparation != nil {
+            // Keep the placeholder off the player until the real item is ready.
             asset = AVMutableComposition()
-            needsDASHPreparation = true
         } else if let fallback = playback.fallbackURL {
             // Direct URL path: live HLS or legacy MP4.  AVPlayer
             // can consume either directly, but B站's CDN still
@@ -700,7 +609,6 @@ final class PlayerController: ObservableObject {
                     ]
                 ]
             )
-            needsDASHPreparation = false
             diagLog(.playback,
                     "AVPlayerController using direct asset",
                     details: ["url": fallback.absoluteString])
@@ -727,11 +635,9 @@ final class PlayerController: ObservableObject {
             // overlay will surface the error and the user
             // can tap "重新播放" without a process crash.
             asset = AVURLAsset(url: URL(string: "about:blank")!)
-            needsDASHPreparation = false
         }
 
-        self.asset = asset
-        self.needsDASHPreparation = needsDASHPreparation
+        self.preparation = preparation
         // Automatic BTR leaves the native direct path in front. A manual
         // multi-connection request needs the Range scheduler from the start.
         self.dashMode = playback.localContext != nil || proxyServer.prefersManualBTR ? .proxyOnly : dashMode
@@ -760,7 +666,7 @@ final class PlayerController: ObservableObject {
         // An empty composition has a zero-duration timeline. Never bind it
         // to AVKit: pressing Play during preparation can otherwise emit an
         // end notification before the real stream exists.
-        self.player = needsDASHPreparation ? AVPlayer() : AVPlayer(playerItem: item)
+        self.player = preparation == nil ? AVPlayer(playerItem: item) : AVPlayer()
         // **B1**: explicit `automaticallyWaitsToMinimizeStalling`
         // on the player instance. Default is already true
         // on iOS 10+ for HLS, but setting it explicitly
@@ -801,20 +707,10 @@ final class PlayerController: ObservableObject {
             }
         }
 
-        // **Build 182**: KVO observers are installed via
-        // `installObservers(on:)` so both `init` (placeholder
-        // item) and `loadPlayback` (real item) use the same
-        // observer wiring with the `[weak self, weak item] +
-        // currentItem === item` guard (item #10).
-        if !needsDASHPreparation { installObservers(on: item) }
-
-        // **Build 182**: NotificationCenter observers are
-        // installed via `installNotificationObservers(on:)`
-        // so both `init` (placeholder item) and `loadPlayback`
-        // (real item) re-attach them on the new item with
-        // the same `[weak self]` + `currentItem === item`
-        // guard pattern (item #10).
-        if !needsDASHPreparation { installNotificationObservers(on: item) }
+        if preparation == nil {
+            installObservers(on: item)
+            installNotificationObservers(on: item)
+        }
 
         // Periodically poll: AVPlayer does not push a
         // "rate changed" event for the `rate=0 → rate=1`
@@ -823,7 +719,7 @@ final class PlayerController: ObservableObject {
         // a 2Hz timer.
         startPolling()
 
-        if !needsDASHPreparation {
+        if preparation == nil {
             if let initialPlayerError {
                 isPlaying = false
                 playbackState = .failed(initialPlayerError)
@@ -905,8 +801,7 @@ final class PlayerController: ObservableObject {
         } else if wantsToPlay {
             resumeAtSelectedRate()
         }
-        // Manifest preparation has its own deadline. Give each newly
-        // installed item a full budget to reach readyToPlay.
+        // Give each newly installed item a full budget to reach readyToPlay.
         armStallWatchdog()
     }
 
@@ -921,9 +816,9 @@ final class PlayerController: ObservableObject {
         }
         loadTask?.cancel()
         stallTimerTask?.cancel()
-        if directSession != nil {
+        if directSession != nil || (!needsDASHPreparation && player.currentItem != nil) {
             // No stale KVO event, seek completion or delayed stall from the
-            // retired item may supersede the fallback, even during preparation.
+            // retired item may supersede a fallback or local retry.
             detachCurrentItemObservers()
             seekGeneration &+= 1
             activeSeekTarget = nil
@@ -947,6 +842,13 @@ final class PlayerController: ObservableObject {
         let started = ContinuousClock.now
         var indexes = prepared
         do {
+            if case let .merged(videoURL, audioURL) = preparation {
+                let composition = try await Self.mergedComposition(videoURL: videoURL, audioURL: audioURL)
+                try Task.checkCancellation()
+                bindPreparedItem(AVPlayerItem(asset: composition), started: started)
+                return
+            }
+
             if dashMode == .automatic, playback.dash != nil, playback.localContext == nil {
                 do {
                     let validated = try await proxyServer.prepareDirectPlayback(playback)
@@ -955,7 +857,7 @@ final class PlayerController: ObservableObject {
                     let direct = try await DirectHLSAsset.build(playback: playback, prepared: validated)
                     try Task.checkCancellation()
                     directSession = (direct, validated)
-                    bindDASHItem(AVPlayerItem(asset: direct.asset), started: started)
+                    bindPreparedItem(AVPlayerItem(asset: direct.asset), started: started)
                     return
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -978,7 +880,7 @@ final class PlayerController: ObservableObject {
                 )
             }
             try Task.checkCancellation()
-            bindDASHItem(AVPlayerItem(url: url), started: started)
+            bindPreparedItem(AVPlayerItem(url: url), started: started)
         } catch {
             // A cancelled, superseded task owns none of the new load's
             // state. Leave its restore position and observers untouched.
@@ -1000,13 +902,65 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private func bindDASHItem(_ item: AVPlayerItem, started: ContinuousClock.Instant) {
+    /// The audio file is optional. A missing or unreadable audio track
+    /// must not prevent a valid download from playing silently.
+    private static func mergedComposition(videoURL: URL, audioURL: URL?) async throws -> AVMutableComposition {
+        let video = AVURLAsset(url: videoURL)
+        guard let videoTrack = try await video.loadTracks(withMediaType: .video).first else {
+            throw PlayerPlaybackError.playbackSourceUnavailable(detail: "下載的影片缺少視訊軌。")
+        }
+        let videoRange = try await videoTrack.load(.timeRange)
+        try Task.checkCancellation()
+        guard videoRange.duration.isNumeric, videoRange.duration > .zero else {
+            throw PlayerPlaybackError.playbackSourceUnavailable(detail: "下載的影片長度無效。")
+        }
+        let composition = AVMutableComposition()
+        guard let destination = composition.addMutableTrack(
+            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid
+        ) else {
+            throw PlayerPlaybackError.itemFailed(detail: "無法建立視訊軌。")
+        }
+        try destination.insertTimeRange(videoRange, of: videoTrack, at: .zero)
+
+        guard let audioURL, FileManager.default.fileExists(atPath: audioURL.path) else {
+            return composition
+        }
+        do {
+            let audio = AVURLAsset(url: audioURL)
+            guard let audioTrack = try await audio.loadTracks(withMediaType: .audio).first else {
+                return composition
+            }
+            let audioRange = try await audioTrack.load(.timeRange)
+            try Task.checkCancellation()
+            guard audioRange.duration.isNumeric, audioRange.duration > .zero,
+                  let target = composition.addMutableTrack(
+                    withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid
+                  ) else { return composition }
+            // AAC padding can extend past the last video frame.
+            let slice = CMTimeRange(
+                start: audioRange.start, duration: CMTimeMinimum(audioRange.duration, videoRange.duration)
+            )
+            do {
+                try target.insertTimeRange(slice, of: audioTrack, at: .zero)
+            } catch {
+                composition.removeTrack(target)
+                throw error
+            }
+        } catch {
+            try Task.checkCancellation()
+            diagLog(.playback, "Could not attach downloaded audio",
+                    details: ["error": error.localizedDescription])
+        }
+        return composition
+    }
+
+    private func bindPreparedItem(_ item: AVPlayerItem, started: ContinuousClock.Instant) {
         replaceCurrentItemForPlayback(item)
         startPlaybackSession(item: item)
         playbackState = .ready
         let elapsed = started.duration(to: .now).components
-        diagLog(.playback, "DASH item bound", details: [
-            "transport": usesProxy ? "proxy" : "direct",
+        diagLog(.playback, needsDASHPreparation ? "DASH item bound" : "Merged local item bound", details: [
+            "transport": needsDASHPreparation ? (usesProxy ? "proxy" : "direct") : "local",
             "preparationMs": elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
         ])
     }
@@ -1255,15 +1209,15 @@ final class PlayerController: ObservableObject {
                 details: ["trigger": trigger, "usesProxy": usesProxy])
 
         let snapshot = continuationTime
-        retryRestoreTime = snapshot > 0 && (needsDASHPreparation || duration > 0) ? snapshot : nil
-        if needsDASHPreparation {
+        retryRestoreTime = snapshot > 0 && (preparation != nil || duration > 0) ? snapshot : nil
+        if preparation != nil {
             loadPlayback(originalPlayback)
         } else {
             playerError = nil
             isBuffering = false
             isPlaying = true
             playbackState = .preparing
-            let item = AVPlayerItem(asset: asset)
+            let item = AVPlayerItem(asset: playerItem.asset)
             replaceCurrentItemForPlayback(item)
             startPlaybackSession(item: item)
             playbackState = .ready
@@ -1433,10 +1387,7 @@ final class PlayerController: ObservableObject {
         // Xcode 16.4 + iOS 18.5 SDK used in CI no longer
         // surfaces that property on `AVFoundation.AVPlayerItem`
         // — `swiftc` reports
-        // `value of type 'AVPlayerItem' has no member 'errorRecoveryAttempted'`
-        // (the same SDK is also warning on `tracks(withMediaType:)`
-        // and `timeRange`, suggesting AVFoundation is mid-rotation
-        // to the async `load(...)` API surface).
+        // `value of type 'AVPlayerItem' has no member 'errorRecoveryAttempted'`.
         //
         // We don't reintroduce it via `AVKit.AVPlayerItem` because
         // that class is the player-view-controller flavor and
@@ -1977,8 +1928,7 @@ final class PlayerController: ObservableObject {
                     details: ["state": "\(playbackState)"])
             return
         }
-        guard needsDASHPreparation || originalPlayback.fallbackURL != nil ||
-              originalPlayback.localContext?.mergedVideo != nil else { return }
+        guard preparation != nil || originalPlayback.fallbackURL != nil else { return }
         wantsToPlay = true
         restartPlaybackSession(trigger: "manual", resetAttempts: true)
     }

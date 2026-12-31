@@ -1,16 +1,54 @@
 import XCTest
 @testable import Paladala
 
-/// Tests for the pure helpers in `AppVersion.swift`.
-///
-/// We deliberately don't exercise `AppVersion.current` or
-/// `detectReleaseType` here — both depend on the running
-/// bundle's Info.plist and on the simulator's provisioning
-/// state, which is brittle in CI.  The functions below are
-/// the parts of the build-identity flow that need to stay
-/// stable: the SHA-1 fingerprint, the formatted serial, and
-/// the dotted-version comparator used by the update checker.
+/// Test the packaged versions and fingerprint without assuming a particular
+/// signing identity or a hard-coded build number.
 final class AppVersionTests: XCTestCase {
+
+    func testEnterpriseLabelReadsTheEmbeddedProfilePlist() throws {
+        for allowed in [true, false] {
+            let xml = try PropertyListSerialization.data(
+                fromPropertyList: ["ProvisionsAllDevices": allowed], format: .xml, options: 0
+            )
+            let profile = Data([0xff, 0x80]) + xml + Data([0xfe])
+            XCTAssertEqual(AppVersion.provisionsAllDevices(profile), allowed)
+        }
+        XCTAssertFalse(AppVersion.provisionsAllDevices(Data("<plist>".utf8)))
+    }
+
+    @MainActor
+    func testBuildIdentityMatchesBundleAndDiagnostics() async throws {
+        let version = await AppVersion.identity
+        let repeated = await AppVersion.identity
+        XCTAssertEqual(version, repeated)
+        XCTAssertEqual(version.versionLine, AppVersion.current.versionLine)
+        XCTAssertEqual(version.identifier, AppVersion.makeIdentifier(inputs: version.fingerprintInputs))
+        #if DEBUG
+        XCTAssertEqual(version.releaseType, .debug)
+        #endif
+
+        let proxy = LocalHLSProxyServer(port: 0)
+        defer { proxy.stop() }
+        try await proxy.ensureListenerAsync()
+        try await proxy.waitForListener(timeoutMs: 2_000)
+        let baseURL = try XCTUnwrap(proxy.baseURL)
+        let (data, response) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("diag"))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let summary = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(summary.contains("Fingerprint: \(version.identifier)"))
+        XCTAssertTrue(summary.contains("Release: \(version.releaseType)"))
+    }
+
+    #if !targetEnvironment(macCatalyst)
+    func testEmbeddedWidgetMatchesAppVersions() throws {
+        let plugins = try XCTUnwrap(Bundle.main.builtInPlugInsURL)
+        let widget = try XCTUnwrap(Bundle(url: plugins.appendingPathComponent("PaladalaWidget.appex")))
+        for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+            let appVersion = try XCTUnwrap(Bundle.main.infoDictionary?[key] as? String)
+            XCTAssertEqual(widget.infoDictionary?[key] as? String, appVersion, key)
+        }
+    }
+    #endif
 
     // MARK: - makeIdentifier
 

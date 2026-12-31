@@ -231,6 +231,7 @@ jobs:
             echo "Legacy tag shape $LATEST_TAG — using fallback $MARKET_VERSION"
           fi
           /usr/bin/plutil -replace CFBundleShortVersionString -string "$MARKET_VERSION" "$PLIST"
+          /usr/bin/plutil -replace CFBundleShortVersionString -string "$MARKET_VERSION" "$PROJECT_DIR/${PROJECT_NAME}Widget/Info.plist"
           echo "MARKET_VERSION=$MARKET_VERSION" >> "$GITHUB_ENV"
           echo "Bumped CFBundleShortVersionString: $CURRENT_MV -> $MARKET_VERSION"
 
@@ -341,6 +342,7 @@ jobs:
           if [ "$HIGHEST" -gt "$BASE" ]; then BASE="$HIGHEST"; fi
           NEW=$((BASE + 1))
           /usr/bin/plutil -replace CFBundleVersion -string "$NEW" "$PLIST"
+          /usr/bin/plutil -replace CFBundleVersion -string "$NEW" "$PROJECT_DIR/${PROJECT_NAME}Widget/Info.plist"
           echo "Bumped CFBundleVersion: $CURRENT -> $NEW (highest existing prerelease = $HIGHEST)"
           echo "BUNDLE_VERSION=$NEW" >> "$GITHUB_ENV"
 

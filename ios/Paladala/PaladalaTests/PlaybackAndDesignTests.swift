@@ -103,6 +103,76 @@ final class PlaybackAndDesignTests: XCTestCase {
         XCTAssertNil(controller.player.currentItem)
     }
 
+    private func downloadedPlayback(corruptAudio: Bool = false) throws -> BiliPlayback {
+        // Match the merged MP4 files that DownloadStore exposes to AVFoundation.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let bundle = Bundle(for: Self.self)
+        let video = directory.appendingPathComponent("video.mp4")
+        let audio = directory.appendingPathComponent("audio.mp4")
+        let videoFixture = try XCTUnwrap(bundle.url(forResource: "playback-video", withExtension: "m4s"))
+        try FileManager.default.copyItem(at: videoFixture, to: video)
+        if corruptAudio {
+            try Data("corrupt audio".utf8).write(to: audio)
+        } else {
+            let audioFixture = try XCTUnwrap(bundle.url(forResource: "playback-audio", withExtension: "m4s"))
+            try FileManager.default.copyItem(at: audioFixture, to: audio)
+        }
+        var source = playback(url: video, audioURL: audio)
+        source.localContext = LocalPlaybackContext(
+            directory: directory, mergedVideo: video, mergedAudio: audio
+        )
+        return source
+    }
+
+    func testDownloadedTracksRespectPauseAndSeekDuringPreparationAndRetry() async throws {
+        let controller = PlayerController(playback: try downloadedPlayback())
+        defer { controller.tearDown() }
+        controller.player.isMuted = true
+        XCTAssertFalse(controller.usesProxy)
+        XCTAssertEqual(controller.playbackState, .preparing)
+        XCTAssertNil(controller.player.currentItem)
+        controller.pause()
+        controller.seek(to: 1.5)
+        func seekFinished() -> Bool {
+            controller.player.currentItem?.status == .readyToPlay &&
+                controller.pendingUserSeek == nil && !controller.isSeeking
+        }
+        try await waitUntil { seekFinished() || controller.playerError != nil }
+        XCTAssertNil(controller.playerError)
+        let item = try XCTUnwrap(controller.player.currentItem)
+        XCTAssertTrue(item.asset is AVComposition)
+        XCTAssertTrue(item.tracks.contains { $0.assetTrack?.mediaType == .audio })
+        // The audio fixture has 21 ms of padding beyond the four-second video.
+        XCTAssertEqual(item.duration.seconds, 4, accuracy: 0.001)
+        XCTAssertEqual(controller.player.rate, 0)
+        XCTAssertEqual(controller.currentTime, 1.5, accuracy: 0.05)
+
+        controller.retryPlayback()
+        controller.pause()
+        XCTAssertNil(controller.player.currentItem)
+        try await waitUntil { seekFinished() || controller.playerError != nil }
+        XCTAssertNil(controller.playerError)
+        XCTAssertFalse(controller.player.currentItem === item)
+        XCTAssertEqual(controller.player.currentTime().seconds, 1.5, accuracy: 0.05)
+        XCTAssertEqual(controller.player.rate, 0)
+        controller.play()
+        try await waitUntil { controller.player.currentTime().seconds > 1.8 }
+    }
+
+    func testDownloadedVideoSurvivesUnreadableAudio() async throws {
+        let controller = PlayerController(playback: try downloadedPlayback(corruptAudio: true))
+        defer { controller.tearDown() }
+        controller.pause()
+        try await waitUntil { controller.player.currentItem?.status == .readyToPlay || controller.playerError != nil }
+        XCTAssertNil(controller.playerError)
+        let item = try XCTUnwrap(controller.player.currentItem)
+        XCTAssertEqual(item.duration.seconds, 4, accuracy: 0.001)
+        XCTAssertTrue(item.tracks.contains { $0.assetTrack?.mediaType == .video })
+        XCTAssertFalse(item.tracks.contains { $0.assetTrack?.mediaType == .audio })
+    }
+
     func testPositionPublishesOncePerSecondAndNeverRefreshesAppCommands() {
         let proxy = LocalHLSProxyServer(port: 0)
         let controller = PlayerController(
