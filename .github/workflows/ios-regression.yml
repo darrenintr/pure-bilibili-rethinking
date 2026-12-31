@@ -1,8 +1,6 @@
 name: iOS playback and design regression
 
 on:
-  push:
-    branches: [fix/design-and-video-playback]
   pull_request:
     branches: [working]
     paths:

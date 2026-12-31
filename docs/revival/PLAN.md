@@ -1,6 +1,6 @@
 # Paladala — Revival Plan & Interface Redesign
 
-Date: 2026-10-02 · Status: proposal (nothing implemented yet)
+Original proposal dated 2026-10-02. Section 1 describes the project at that date.
 
 ## 1. Where the project actually stands
 
@@ -21,12 +21,18 @@ Root cause of the stall: the player stack decision (AVPlayer + local HLS proxy v
 ## 2. Revival plan
 
 ### Phase 0 — Stop the bleeding (2–3 days)
+
+> PR #8 retired the IJKPlayer workflows, moved the app and widget versions to shared Xcode project settings and archived the old changelog under `docs/history/`.
+
 1. **Freeze the engine decision.** Keep AVPlayer + `LocalHLSProxyServer` (it works and ships). Park IJKPlayer and `experimental/ffmpeg` on a branch; delete `ijkplayer-ci.yml` / `ijkplayer-spike.yml` from main. This removes the CI churn.
 2. **One version source**: Info.plist reads `MARKETING_VERSION`/build from xcconfig; CI only tags.
 3. **Repo cleanup**: remove the `.ipa` (use Releases), `.backup`, `.gitkeep-empty`; move the iLoader tutorial to `docs/sideload.md`; write a real README (what/screens/build/install/AltStore).
 4. **Trim release notes** to auto-generated GitHub Releases; keep one `CHANGELOG.md` header-per-minor.
 
 ### Phase 1 — Make it safe to change (1–2 weeks)
+
+> PR #8 completed the API client portion of item 2. The shared client now has 11 domain extensions.
+
 1. Add a Swift Package `PaladalaCore` (models, API client, auth) with unit tests for signing, WBI, parsing, comment pipeline. Add a `swift test` + `xcodebuild build` PR check (macOS runner) — fast, no FFmpeg.
 2. Split the giants along existing seams: `BilibiliAPIClient` → per-domain files (Feed, Video, Auth, Live, Relation); `VideoDetailView` → Player area / Info / Comments / Related.
 3. Delete `classic` variant fully; collapse to **one** design system (below).
